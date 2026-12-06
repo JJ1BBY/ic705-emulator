@@ -1,0 +1,19 @@
+diff --git a/qemu/target/arm/helper.c b/qemu/target/arm/helper.c
+index 60c9db9..4fb0b51 100644
+--- a/qemu/target/arm/helper.c
++++ b/qemu/target/arm/helper.c
+@@ -273,7 +273,13 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
+-    if (raw_read(env, ri) != value && !arm_feature(env, ARM_FEATURE_PMSA)
++    /* IC705 patch 0004: flush only when the ASID (bits [7:0]) changes. PROCID (bits [31:8]) is
++     * used by the debug and trace logic only; the ASID is what tells process-specific
++     * translation table entries apart (ARMv7-A/R ARM DDI0406C, "CONTEXTIDR, Context ID
++     * Register, VMSA": Using the CONTEXTIDR). The IC-705 RTOS writes a new PROCID on every
++     * task switch with the ASID always 0, which flushed the whole TLB each time.
++     */
++    if (((raw_read(env, ri) ^ value) & 0xff) != 0 && !arm_feature(env, ARM_FEATURE_PMSA)
+         && !extended_addresses_enabled(env)) {
+         /* For VMSA (when not using the LPAE long descriptor page table
+          * format) this register includes the ASID, so do a TLB flush.

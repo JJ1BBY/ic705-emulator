@@ -1,0 +1,16 @@
+# The firmware and everything made from it stay on the user's machine
+/firmware/
+*.[Dd][Aa][Tt]
+*.bin
+*.img
+/work/
+# local builds
+/.venv/
+__pycache__/
+*.py[cod]
+/emu_unicorn/cfast/*.dll
+/emu_unicorn/cfast/*.lib
+/emu_unicorn/cfast/*.pdb
+/tools/rza1h/c/*.dll
+/tools/rza1h/c/*.lib
+/tools/rza1h/c/*.pdb

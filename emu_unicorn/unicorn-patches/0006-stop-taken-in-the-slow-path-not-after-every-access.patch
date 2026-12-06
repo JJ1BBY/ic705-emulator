@@ -1,0 +1,196 @@
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2943,7 +2943,8 @@
+         }
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+ }
+ 
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -2978,7 +2979,8 @@
+         tcg_temp_free_i32(tcg_ctx, swap);
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+ }
+ 
+ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -2993,7 +2995,8 @@
+         } else {
+             tcg_gen_movi_i32(tcg_ctx, TCGV_HIGH(tcg_ctx, val), 0);
+         }
+-        check_exit_request(tcg_ctx);
++        /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+         return;
+     }
+ #endif
+@@ -3035,7 +3038,8 @@
+             g_assert_not_reached();
+         }
+     }
+-    check_exit_request(tcg_ctx);
++    /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+ }
+ 
+ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -3045,7 +3049,8 @@
+ #if TCG_TARGET_REG_BITS == 32
+     if ((memop & MO_SIZE) < MO_64) {
+         tcg_gen_qemu_st_i32(tcg_ctx, TCGV_LOW(tcg_ctx, val), addr, idx, memop);
+-        check_exit_request(tcg_ctx);
++        /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+         return;
+     }
+ #endif
+@@ -3081,7 +3086,8 @@
+     if (swap) {
+         tcg_temp_free_i64(tcg_ctx, swap);
+     }
+-    check_exit_request(tcg_ctx);
++    /* IC-705 patch 0006: no helper call here; a stop requested during the access is taken in the
++       slow path (cputlb.c, uc_exit_after_access) */
+ }
+ 
+ static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -373,6 +373,8 @@
+     // stop request is pending, so that the next instruction's check stops as check_exit_request did)
+     int64_t count_left;
+     int count_mode;
++    // IC-705 patch 0006: slow-path accesses in progress (an unaligned access is done as two or more)
++    int access_depth;
+     // after a switch from 2 to 1 in the middle of a run, the count hook counts in count_left too (the rest
+     // of the running block still has the compiled count): one counter
+     bool count_unified;
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -1546,11 +1546,72 @@
+     }
+ }
+ 
++/* IC-705 patch 0006: a stop requested during a slow-path access (an MMIO callback, a memory hook, an
++ * unmapped or protected access that a hook handled) is taken after the access, back at the start of the
++ * instruction, as helper_check_exit_request did when the translator emitted it after every load and store.
++ * Fast-path accesses (RAM) call nothing that could request a stop. In an ARM IT block the translator did not
++ * emit that check (no_exit_request), so the instruction's IT state is looked at first. */
++static void uc_exit_after_access(CPUArchState *env, uintptr_t retaddr)
++{
++    struct uc_struct *uc = env->uc;
++    CPUState *cpu = env_cpu(env);
++
++    if (!retaddr || !cpu_loop_exit_requested(cpu)) {
++        return;
++    }
++#ifdef TARGET_ARM
++    {
++        /* what cpu_restore_state writes; put back when the access goes on (inside an IT block the
++         * translator keeps the IT state itself and need not write condexec_bits again) */
++        uint32_t pc = env->regs[15], it = env->condexec_bits;
++        uint64_t syn = env->exception.syndrome;
++        cpu_restore_state(cpu, retaddr, false);
++        if (env->condexec_bits) {
++            env->regs[15] = pc;
++            env->condexec_bits = it;
++            env->exception.syndrome = syn;
++            return;
++        }
++    }
++#endif
++    if (uc->nested_level == 1) {
++        tb_exec_unlock(uc);
++    }
++    cpu->tcg_exit_req = 0;
++    if (uc->skip_sync_pc_on_exit) {
++        uc->skip_sync_pc_on_exit = false;
++        cpu_loop_exit(cpu);
++    } else {
++        cpu_loop_exit_restore(cpu, retaddr);
++    }
++}
++
++static inline uint64_t
++load_helper_r(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++              uintptr_t retaddr, MemOp op, bool code_read,
++              FullLoadHelper *full_load);
++
+ static inline uint64_t
+ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+             uintptr_t retaddr, MemOp op, bool code_read,
+             FullLoadHelper *full_load)
+ {
++    struct uc_struct *uc = env->uc;
++    uint64_t r;
++
++    uc->access_depth++;
++    r = load_helper_r(env, addr, oi, retaddr, op, code_read, full_load);
++    if (--uc->access_depth == 0 && !code_read) {
++        uc_exit_after_access(env, retaddr);
++    }
++    return r;
++}
++
++static inline uint64_t
++load_helper_r(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++              uintptr_t retaddr, MemOp op, bool code_read,
++              FullLoadHelper *full_load)
++{
+     uintptr_t mmu_idx = get_mmuidx(oi);
+     uintptr_t index = tlb_index(env, mmu_idx, addr);
+     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+@@ -2192,10 +2253,27 @@
+ }
+ 
+ static inline void
++store_helper_r(CPUArchState *env, target_ulong addr, uint64_t val,
++               TCGMemOpIdx oi, uintptr_t retaddr, MemOp op);
++
++static inline void
+ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+              TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
+ {
+     struct uc_struct *uc = env->uc;
++
++    uc->access_depth++;
++    store_helper_r(env, addr, val, oi, retaddr, op);
++    if (--uc->access_depth == 0) {
++        uc_exit_after_access(env, retaddr);    /* IC-705 patch 0006 */
++    }
++}
++
++static inline void
++store_helper_r(CPUArchState *env, target_ulong addr, uint64_t val,
++               TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
++{
++    struct uc_struct *uc = env->uc;
+     HOOK_FOREACH_VAR_DECLARE;
+     uintptr_t mmu_idx = get_mmuidx(oi);
+     uintptr_t index = tlb_index(env, mmu_idx, addr);
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -575,6 +575,7 @@
+     /* prepare setjmp context for exception handling */
+     // if (sigsetjmp(cpu->jmp_env, 0) != 0) {
+     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
++        uc->access_depth = 0;                 // IC-705 patch 0006
+ #if defined(__clang__) || !QEMU_GNUC_PREREQ(4, 6)
+         /* Some compilers wrongly smash all local variables after
+          * siglongjmp. There were bug reports for gcc 4.5.0 and clang.
+--- a/uc.c
++++ b/uc.c
+@@ -1202,6 +1202,7 @@
+ 
+     uc->emu_count = count;
+     uc->count_unified = false;
++    uc->access_depth = 0;     // IC-705 patch 0006
+     // IC-705 patch 0005: when nothing else hooks UC_HOOK_CODE (ARM only), the count is compiled into
+     // the translated code (no helper call per instruction). Blocks translated one way are flushed
+     // when the other way is chosen.

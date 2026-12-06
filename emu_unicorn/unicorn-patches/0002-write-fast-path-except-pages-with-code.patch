@@ -1,0 +1,116 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 3d0bebd..64c3572 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -612,10 +612,48 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
+ 
+ /* update the TLBs so that writes to code in the virtual page 'addr'
+    can be detected */
++/* C-2.2-12: the first translated block of the physical page: every TLB entry that maps it
++ * (whatever the virtual address) gets TLB_NOTDIRTY, so that writes to the page are seen. */
++static void tlb_protect_ram_page1(struct uc_struct *uc, CPUTLBEntry *te, CPUIOTLBEntry *io, ram_addr_t page)
++{
++    uintptr_t a = te->addr_write;
++    if (a & (TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY)) {
++        return;
++    }
++    if ((((a & TARGET_PAGE_MASK) + io->addr) & TARGET_PAGE_MASK) == page) {
++        te->addr_write = te->addr_write | TLB_NOTDIRTY;
++    }
++}
++
++static void tlb_protect_ram_page(struct uc_struct *uc, ram_addr_t ram_addr)
++{
++    CPUState *cpu = uc->cpu;
++    CPUArchState *env;
++    ram_addr_t page = ram_addr & TARGET_PAGE_MASK;
++    int mmu_idx;
++
++    if (!cpu) {
++        return;
++    }
++    env = cpu->env_ptr;
++    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++        unsigned int i, n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
++        for (i = 0; i < n; i++) {
++            tlb_protect_ram_page1(uc, &env_tlb(env)->f[mmu_idx].table[i],
++                                  &env_tlb(env)->d[mmu_idx].iotlb[i], page);
++        }
++        for (i = 0; i < CPU_VTLB_SIZE; i++) {
++            tlb_protect_ram_page1(uc, &env_tlb(env)->d[mmu_idx].vtable[i],
++                                  &env_tlb(env)->d[mmu_idx].viotlb[i], page);
++        }
++    }
++}
++
+ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
+     cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
+                                              DIRTY_MEMORY_CODE);
++    tlb_protect_ram_page(uc, ram_addr);
+ }
+ 
+ /* update the TLB so that writes in physical page 'phys_addr' are no longer
+@@ -874,7 +912,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         if (prot & PAGE_WRITE) {
+             if (section->readonly) {
+                 write_address |= TLB_DISCARD_WRITE;
+-            } else if (cpu_physical_memory_is_clean(iotlb)) {
++            } else if (uc_ram_write_slow(cpu->uc, iotlb, section->mr)) {
+                 write_address |= TLB_NOTDIRTY;
+             }
+         }
+@@ -1208,9 +1246,10 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     // - have memory hooks installed
+     // - or doing snapshot
+     // , then never clean the tlb
+-    if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+-            !(tlbe->addr_code != -1) &&
+-            !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
++    // C-2.2-12: the TLB entry is cleaned when the page holds no translated code (any more) and the
++    // region is writable; see uc_ram_write_slow(). Memory hooks (UC_HOOK_MEM_READ/WRITE) bypass the
++    // TCG fast path anyway (tcg_uc_has_hookmem).
++    if (mr && !uc_ram_write_slow(cpu->uc, ram_addr, mr)) {
+         tlb_set_dirty(cpu, mem_vaddr);
+     }
+ }
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 71b6b2b..76dbe41 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1297,6 +1297,13 @@ void tb_cleanup(struct uc_struct *uc)
+     }
+ }
+ 
++/* C-2.2-12: does the physical page hold translated code? */
++bool uc_page_has_tb(struct uc_struct *uc, ram_addr_t ram_addr)
++{
++    PageDesc *p = page_find(uc, ram_addr >> TARGET_PAGE_BITS);
++    return p && p->first_tb;
++}
++
+ /* Set to NULL all the 'first_tb' fields in all PageDescs. */
+ static void page_flush_tb_1(struct uc_struct *uc, int level, void **lp)
+ {
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index 68c6567..f91c084 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -477,6 +477,17 @@ address_space_translate_for_iotlb(CPUState *cpu, int asidx, hwaddr addr,
+ hwaddr memory_region_section_get_iotlb(CPUState *cpu,
+                                        MemoryRegionSection *section);
+ 
++/* C-2.2-12 (IC-705 clean-room emulator): does the physical page hold translated code? (translate-all.c) */
++bool uc_page_has_tb(struct uc_struct *uc, ram_addr_t ram_addr);
++
++/* C-2.2-12: a write to this RAM page needs the slow path (store_helper): there is translated code in
++ * the page (self-modifying code), the region is not writable (the permission check and its hooks),
++ * or a snapshot is active. Otherwise the TCG store fast path may be used. */
++static inline bool uc_ram_write_slow(struct uc_struct *uc, ram_addr_t ram_addr, MemoryRegion *mr)
++{
++    return uc->snapshot_level || !mr || !(mr->perms & UC_PROT_WRITE) || uc_page_has_tb(uc, ram_addr);
++}
++
+ static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)
+ {
+     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_UNMAPPED, paddr))

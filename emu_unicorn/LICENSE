@@ -1,0 +1,12 @@
+The files in this directory (emu_unicorn/) are licensed under the GNU General
+Public License, version 2 only (SPDX: GPL-2.0-only), because they link the
+Unicorn CPU emulator, which is GPL-2.0. The whole repository uses the same
+license (LICENSE at the top).
+
+Apart from licensing, the rest of the repository does not import anything from
+emu_unicorn/ or from unicorn (checked by tests/test_license_boundary.py): the
+peripheral models in tools/ do not depend on a particular CPU emulator.
+
+The full text of the GPL-2.0 is in COPYING in this directory and in LICENSE at
+the top (also available from the Free Software Foundation,
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt).

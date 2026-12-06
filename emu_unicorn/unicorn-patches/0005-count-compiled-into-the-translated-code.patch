@@ -1,0 +1,255 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -368,6 +368,14 @@
+ 
+     size_t emu_counter; // current counter of uc_emu_start()
+     size_t emu_count;   // save counter of uc_emu_start()
++    // IC-705 patch 0005: count_mode 0 no count, 1 the count hook (UC_HOOK_CODE), 2 the count compiled
++    // into the translated code (count_left: instructions left; UC_COUNT_BIAS is subtracted while a
++    // stop request is pending, so that the next instruction's check stops as check_exit_request did)
++    int64_t count_left;
++    int count_mode;
++    // after a switch from 2 to 1 in the middle of a run, the count hook counts in count_left too (the rest
++    // of the running block still has the compiled count): one counter
++    bool count_unified;
+ 
+     int size_recur_mem; // size for mem access when in a recursive call
+ 
+@@ -543,8 +551,14 @@
+     return UC_ERR_OK;
+ }
+ 
++#define UC_COUNT_BIAS ((int64_t)1 << 60)
++
+ static inline void revert_uc_emu_stop(uc_engine *uc)
+ {
++    // IC-705 patch 0005: the pending stop no longer shows in count_left
++    if (uc->count_left < -(UC_COUNT_BIAS / 2)) {
++        uc->count_left += UC_COUNT_BIAS;
++    }
+     uc->stop_request = 0;
+     uc->cpu->exit_request = 0;
+     uc->cpu->tcg_exit_req = 0;
+--- a/uc.c
++++ b/uc.c
+@@ -1043,6 +1043,17 @@
+ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
+                           void *user_data)
+ {
++    // IC-705 patch 0005: after a switch in the middle of a run, the one counter is count_left
++    if (uc->count_unified) {
++        int64_t left = --uc->count_left;
++        if (left < -(UC_COUNT_BIAS / 2)) {
++            left += UC_COUNT_BIAS;
++        }
++        if (left < 0) {
++            uc_emu_stop(uc);
++        }
++        return;
++    }
+     // count this instruction. ah ah ah.
+     uc->emu_counter++;
+     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter, address);
+@@ -1190,6 +1201,27 @@
+     uc->stop_request = false;
+ 
+     uc->emu_count = count;
++    uc->count_unified = false;
++    // IC-705 patch 0005: when nothing else hooks UC_HOOK_CODE (ARM only), the count is compiled into
++    // the translated code (no helper call per instruction). Blocks translated one way are flushed
++    // when the other way is chosen.
++    {
++        int other = uc->hooks_count[UC_HOOK_CODE_IDX] - (uc->count_hook != 0 ? 1 : 0);
++        if (count > 0 && other == 0 && uc->arch == UC_ARCH_ARM) {
++            if (uc->count_hook != 0) {
++                uc_hook_del(uc, uc->count_hook);
++                uc->count_hook = 0;
++            }
++            if (uc->count_mode != 2) {
++                uc->count_mode = 2;
++                uc->tb_flush(uc);
++            }
++            uc->count_left = (int64_t)count;
++        } else if (uc->count_mode == 2) {
++            uc->count_mode = 0;
++            uc->tb_flush(uc);
++        }
++    }
+     // remove count hook if counting isn't necessary
+     if (count <= 0 && uc->count_hook != 0) {
+         uc_hook_del(uc, uc->count_hook);
+@@ -1199,7 +1231,8 @@
+         uc->tb_flush(uc);
+     }
+     // set up count hook to count instructions.
+-    if (count > 0 && uc->count_hook == 0) {
++    if (count > 0 && uc->count_hook == 0 && uc->count_mode != 2) {
++        uc->count_mode = 1;
+         uc_err err;
+         // callback to count instructions must be run before everything else,
+         // so instead of appending, we must insert the hook at the begin
+@@ -1257,6 +1290,12 @@
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
+     UC_INIT(uc);
++    // IC-705 patch 0005: the next instruction's compiled count check sees the request (it is
++    // subtracted once; a stop from another thread that loses the race with the translated code's
++    // read-modify-write is still taken at the next block start, cpu_exit below)
++    if ((uc->count_mode == 2 || uc->count_unified) && uc->count_left >= -(UC_COUNT_BIAS / 2)) {
++        uc->count_left -= UC_COUNT_BIAS;
++    }
+     uc->stop_request = true;
+     uc_err err = break_translation_loop(uc);
+     restore_jit_state(uc);
+@@ -2022,6 +2061,17 @@
+         i++;
+     }
+ 
++    // IC-705 patch 0005: another code hook while the count is compiled in: count with the hook from
++    // here on (the instructions counted so far are kept) and translate again
++    if ((type & UC_HOOK_CODE) && uc->count_mode == 2 && callback != (void *)hook_count_cb) {
++        uc->count_mode = 1;
++        uc->count_unified = true;            // keep counting in count_left
++        uc->hook_insert = 1;
++        uc_hook_add(uc, &uc->count_hook, UC_HOOK_CODE, hook_count_cb, NULL, 1, 0);
++        uc->hook_insert = 0;
++        uc->tb_flush(uc);
++    }
++
+     // C-2.2-12/13 (IC-705 clean-room emulator): translated blocks have the store/load fast path
+     // compiled in (tcg_uc_has_hookmem was false when they were translated); a memory hook added now must
+     // see their accesses too, so they are translated again.
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -260,4 +260,6 @@
+ 
+ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ 
+-DEF_HELPER_2(check_exit_request, void, ptr, i32)
+\ No newline at end of file
++DEF_HELPER_2(check_exit_request, void, ptr, i32)
++DEF_HELPER_1(uc_count_exit, void, ptr)
++DEF_HELPER_1(uc_count_it, void, ptr)
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -165,6 +165,40 @@
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+ }
+ 
++/* IC-705 patch 0005: the compiled count of an instruction went below 0: the count is used up or a stop
++ * is pending. Same as the count hook (uc_emu_stop when the count is exceeded) followed by
++ * check_exit_request: leave before the instruction. */
++void HELPER(uc_count_exit)(void *p)
++{
++    uc_engine *uc = p;
++
++    if (!uc->stop_request) {
++        uc->stop_request = true;
++        cpu_exit(uc->cpu);
++    }
++    if (uc->nested_level == 1) {
++        tb_exec_unlock(uc);
++    }
++    uc->cpu->tcg_exit_req = 0;
++    if (uc->skip_sync_pc_on_exit) {
++        uc->skip_sync_pc_on_exit = false;
++        cpu_loop_exit(uc->cpu);
++    } else {
++        cpu_loop_exit_restore(uc->cpu, GETPC());
++    }
++}
++
++/* IC-705 patch 0005: the same in an ARM IT block (UC_HOOK_FLAG_NO_STOP): a pending stop is withdrawn,
++ * as helper_uc_tracecode does; a used-up count stops at the first instruction after the block. */
++void HELPER(uc_count_it)(void *p)
++{
++    uc_engine *uc = p;
++
++    if (uc->stop_request) {
++        revert_uc_emu_stop(uc);
++    }
++}
++
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2847,6 +2847,32 @@
+ #endif
+ }
+ 
++/* IC-705 patch 0005: count this instruction (count_mode 2). count_left is read, decremented and
++ * written back; below 0 (count used up or a stop pending) a helper leaves before the instruction
++ * (in_it: in an IT block, the helper only withdraws a pending stop). No temporary lives across the label. */
++void gen_uc_count(TCGContext *tcg_ctx, bool in_it)
++{
++    TCGv_ptr pleft = tcg_const_ptr(tcg_ctx, &tcg_ctx->uc->count_left);
++    TCGv_i64 v = tcg_temp_new_i64(tcg_ctx);
++    TCGLabel *l = gen_new_label(tcg_ctx);
++    TCGv_ptr puc;
++
++    tcg_gen_ld_i64(tcg_ctx, v, pleft, 0);
++    tcg_gen_subi_i64(tcg_ctx, v, v, 1);
++    tcg_gen_st_i64(tcg_ctx, v, pleft, 0);
++    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GE, v, 0, l);
++    tcg_temp_free_i64(tcg_ctx, v);
++    tcg_temp_free_ptr(tcg_ctx, pleft);
++    puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
++    if (in_it) {
++        gen_helper_uc_count_it(tcg_ctx, puc);
++    } else {
++        gen_helper_uc_count_exit(tcg_ctx, puc);
++    }
++    tcg_temp_free_ptr(tcg_ctx, puc);
++    gen_set_label(tcg_ctx, l);
++}
++
+ // Unicorn engine
+ // check if the last memory access was invalid
+ // if so, we jump to the block epilogue to quit immediately.
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -1575,6 +1575,7 @@
+ bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
+ 
+ void check_exit_request(TCGContext *tcg_ctx);
++void gen_uc_count(TCGContext *tcg_ctx, bool in_it);   /* IC-705 patch 0005 */
+ 
+ void tcg_dump_ops(TCGContext *s, bool have_prefs, const char *headline);
+ 
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -10952,6 +10952,10 @@
+         gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, s->uc, s->pc_curr);
+         // the callback might want to stop emulation immediately
+         check_exit_request(tcg_ctx);
++    } else if (s->uc->count_mode == 2) {
++        // IC-705 patch 0005: the count without a hook (PC synced as above)
++        gen_set_pc_im(s, s->pc_curr);
++        gen_uc_count(tcg_ctx, false);
+     }
+ 
+     if (cond == 0xf) {
+@@ -11603,6 +11607,10 @@
+         }
+         // the callback might want to stop emulation immediately
+         check_exit_request(tcg_ctx);
++    } else if (uc->count_mode == 2) {
++        // IC-705 patch 0005: the count without a hook (PC synced as above; in an IT block no stop)
++        gen_set_pc_im(dc, dc->base.pc_next - insn_size);
++        gen_uc_count(tcg_ctx, uc->no_exit_request);
+     }
+ 
+     tcg_ctx->pc_start = dc->base.pc_next - insn_size;
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -75,7 +75,7 @@
+          * of the start of the TB.
+          */
+         CPUClass *cc = CPU_GET_CLASS(cpu);
+-        if (!HOOK_EXISTS(env->uc, UC_HOOK_CODE)) {
++        if (!HOOK_EXISTS(env->uc, UC_HOOK_CODE) && env->uc->count_mode != 2) {   // IC-705 0005: as with the count hook
+             // We should sync pc for R/W error.
+             switch (env->uc->invalid_error) {
+                 case UC_ERR_WRITE_PROT:

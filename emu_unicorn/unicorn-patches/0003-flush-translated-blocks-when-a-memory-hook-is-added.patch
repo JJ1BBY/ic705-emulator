@@ -1,0 +1,18 @@
+diff --git a/uc.c b/uc.c
+index 75b89a0..bdba7e7 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2022,6 +2022,13 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+         i++;
+     }
+ 
++    // C-2.2-12/13 (IC-705 clean-room emulator): translated blocks have the store/load fast path
++    // compiled in (tcg_uc_has_hookmem was false when they were translated); a memory hook added now must
++    // see their accesses too, so they are translated again.
++    if (type & (UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE | UC_HOOK_MEM_READ_AFTER)) {
++        uc->tb_flush(uc);
++    }
++
+     // we didn't use the hook
+     // TODO: return an error?
+     if (hook->refs == 0) {

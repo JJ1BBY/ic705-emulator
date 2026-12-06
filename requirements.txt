@@ -1,0 +1,7 @@
+# versions this repository was tested with (Python 3.14.3, Windows 11 x64)
+unicorn==2.1.4
+capstone==5.0.9
+dill==0.4.1
+numpy==2.5.5
+pillow==13.0.0
+ziglang==0.17.1

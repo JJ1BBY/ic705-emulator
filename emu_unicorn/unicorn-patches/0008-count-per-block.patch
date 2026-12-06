@@ -1,0 +1,475 @@
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 90885ed..c04d78b 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -378,6 +378,20 @@ struct uc_struct {
+     // after a switch from 2 to 1 in the middle of a run, the count hook counts in count_left too (the rest
+     // of the running block still has the compiled count): one counter
+     bool count_unified;
++    // IC-705 patch 0008: the instructions outside IT blocks are counted once per translated block
++    // (count_mode 2). count_tb: the block whose count was taken and that is running (its instructions that
++    // did not start are given back when it is left in the middle); count_short: run a block of at most this
++    // many instructions next (the count does not cover a whole block); count_lost: mid-block exits whose
++    // instruction was not found (must stay 0);
++    // count_shorts: short blocks run. Translation: count_op_total / count_op_b, the placeholders of the
++    // block's instruction count and of its instructions outside IT blocks (count_nonit), filled in by gen_tb_end.
++    void *count_tb;
++    int count_short;
++    uint64_t count_lost;
++    uint64_t count_shorts;
++    void *count_op_total;
++    void *count_op_b;
++    int count_nonit;
+ 
+     int size_recur_mem; // size for mem access when in a recursive call
+ 
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 054f065..9817d1c 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -58,6 +58,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
+     UC_TRACE_START(UC_TRACE_TB_EXEC);
+     tb_exec_lock(cpu->uc);
+     ret = tcg_qemu_tb_exec(env, tb_ptr);
++    cpu->uc->count_tb = NULL;       // IC-705 patch 0008: the blocks run ended (not left in the middle)
+     if (cpu->uc->nested_level == 1) {
+         // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+         tb_exec_unlock(cpu->uc);
+@@ -549,6 +550,49 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+     }
+ }
+ 
++/* IC-705 patch 0008: run a block of at most uc->count_short instructions (or to the end of an IT block).
++   Kept like any block, looked up by its cflags (CF_UC_SHORT and the count are in CF_HASH_MASK; the blocks
++   of the normal lookup have neither), so a slice that ends at the same place again translates nothing.
++   It is run on its own (no jump into it or out of it is patched: last_tb is NULL after it). */
++static void uc_count_run_short(CPUState *cpu)
++{
++    struct uc_struct *uc = cpu->uc;
++    TranslationBlock *tb;
++    target_ulong pc, cs_base;
++    uint32_t flags;
++    uint32_t cflags = curr_cflags() | CF_UC_SHORT | (uint32_t)MIN(uc->count_short, CF_COUNT_MASK);
++
++    uc->count_short = 0;
++    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
++    if (tb == NULL) {
++        mmap_lock();
++        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
++        mmap_unlock();
++    }
++    cpu_tb_exec(cpu, tb);
++}
++
++/* IC-705 patch 0008: a longjmp out of a block whose count was taken, not through cpu_restore_state (an
++   exception raised without a return address): give back its instructions outside IT blocks that did not
++   start. The PC is the instruction's own (synced before every instruction), or the end of the block (SVC:
++   the last instruction). */
++static void uc_count_landing(struct uc_struct *uc, CPUState *cpu)
++{
++    if (uc->count_tb) {
++        TranslationBlock *tb = uc->count_tb;
++        CPUArchState *env = cpu->env_ptr;
++        int i;
++
++        uc->count_tb = NULL;
++        i = uc_tb_insn_index(tb, env->regs[15]);
++        if (i >= 0) {
++            uc->count_left += uc_tb_count_after(uc, tb, i);
++        } else if (i != -2) {
++            uc->count_lost++;
++        }
++    }
++}
++
+ /* main execution loop */
+ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+ {
+@@ -576,6 +620,7 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+     // if (sigsetjmp(cpu->jmp_env, 0) != 0) {
+     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
+         uc->access_depth = 0;                 // IC-705 patch 0006
++        uc_count_landing(uc, cpu);            // IC-705 patch 0008
+ #if defined(__clang__) || !QEMU_GNUC_PREREQ(4, 6)
+         /* Some compilers wrongly smash all local variables after
+          * siglongjmp. There were bug reports for gcc 4.5.0 and clang.
+@@ -597,9 +642,16 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+         int tb_exit = 0;
+ 
+         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+-            uint32_t cflags = cpu->cflags_next_tb;
++            uint32_t cflags;
+             TranslationBlock *tb;
+ 
++            if (uc->count_short) {            // IC-705 patch 0008
++                uc_count_run_short(cpu);
++                last_tb = NULL;
++                continue;
++            }
++            cflags = cpu->cflags_next_tb;
++
+             /* When requested, use an exact setting for cflags for the next
+                execution.  This is used for icount, precise smc, and stop-
+                after-access watchpoints.  Since this request should never
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 271ad33..9b310f5 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -199,9 +199,57 @@ void HELPER(uc_count_it)(void *p)
+     }
+ }
+ 
++/* IC-705 patch 0008: at the first instruction of a block, the count left does not cover its n instructions
++ * (n: all of them, an upper bound of what it counts) or a stop is pending. The same points as 0005's count of
++ * every instruction:
++ * - a pending stop: inside an IT block it is withdrawn (as uc_count_it); then, if the count covers the
++ *   block, the block runs (return: the caller takes its count); outside, the block is left before its
++ *   first instruction (as uc_count_exit);
++ * - nothing left, outside an IT block: stop before the first instruction (as uc_count_exit);
++ * - otherwise: back to cpu_exec, which runs a block of at most the instructions left (at least 1 inside an
++ *   IT block; the translator extends it to the end of the IT block, where 0005 stops), uc_count_run_short. */
++void HELPER(uc_count_block)(void *p, uint64_t n, uint32_t in_it)
++{
++    uc_engine *uc = p;
++    int64_t left = uc->count_left;
++
++    uc->count_tb = NULL;
++    if (left < -(UC_COUNT_BIAS / 2) && in_it) {
++        revert_uc_emu_stop(uc);
++        left = uc->count_left;
++        if (left >= (int64_t)n) {
++            return;
++        }
++    }
++    if (left < -(UC_COUNT_BIAS / 2) || (left <= 0 && !in_it)) {
++        if (!uc->stop_request) {
++            uc->stop_request = true;
++            cpu_exit(uc->cpu);
++        }
++        if (uc->nested_level == 1) {
++            tb_exec_unlock(uc);
++        }
++        uc->cpu->tcg_exit_req = 0;
++        if (uc->skip_sync_pc_on_exit) {
++            uc->skip_sync_pc_on_exit = false;
++            cpu_loop_exit(uc->cpu);
++        } else {
++            cpu_loop_exit_restore(uc->cpu, GETPC());
++        }
++    }
++    uc->count_short = left > 0 ? (int)left : 1;
++    uc->count_shorts++;
++    if (uc->nested_level == 1) {
++        tb_exec_unlock(uc);
++    }
++    cpu_loop_exit_restore(uc->cpu, GETPC());
++}
++
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
++    uc->count_tb = NULL;            // IC-705 patch 0008: a block starts, the one before ended
++
+     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+         // There are stil something we have to before exiting to be compatible with previous behaviors
+ 
+diff --git a/qemu/accel/tcg/tcg-runtime.h b/qemu/accel/tcg/tcg-runtime.h
+index 03945ec..d7cef02 100644
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -263,3 +263,4 @@ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_2(check_exit_request, void, ptr, i32)
+ DEF_HELPER_1(uc_count_exit, void, ptr)
+ DEF_HELPER_1(uc_count_it, void, ptr)
++DEF_HELPER_3(uc_count_block, void, ptr, i64, i32)
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 76dbe41..cce74eb 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -307,6 +307,11 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+     return -1;
+ 
+  found:
++    // IC-705 patch 0008: the block is left at instruction i (it started; the ones after did not)
++    if (reset_icount && cpu->uc->count_tb == tb) {
++        cpu->uc->count_left += uc_tb_count_after(cpu->uc, tb, i);
++        cpu->uc->count_tb = NULL;
++    }
+     if (reset_icount && (tb_cflags(tb) & CF_USE_ICOUNT)) {
+         /* Reset the cycle counter to the start of the block
+            and shift if to the number of actually executed instructions */
+@@ -317,6 +322,49 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+     return 0;
+ }
+ 
++/* IC-705 patch 0008: the index of the instruction at guest pc in tb, -2 when pc is the end of the block,
++   -1 when not found */
++int uc_tb_insn_index(TranslationBlock *tb, target_ulong pc)
++{
++    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
++    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
++    int i, j;
++
++    for (i = 0; i < tb->icount; ++i) {
++        for (j = 0; j < TARGET_INSN_START_WORDS; ++j) {
++            data[j] += decode_sleb128(&p);
++        }
++        decode_sleb128(&p);
++        if (data[0] == pc) {
++            return i;
++        }
++    }
++    return pc == tb->pc + tb->size ? -2 : -1;
++}
++
++/* IC-705 patch 0008: the block's instructions after index i that its count took (outside IT blocks: on ARM
++   insn_start's second word is the IT state, condexec_bits, whose low 4 bits are 0 outside an IT block; the
++   instruction at the "run until" address is not counted) */
++int uc_tb_count_after(struct uc_struct *uc, TranslationBlock *tb, int i)
++{
++    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
++    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
++    int k, j, n = 0;
++
++    for (k = 0; k < tb->icount; ++k) {
++        for (j = 0; j < TARGET_INSN_START_WORDS; ++j) {
++            data[j] += decode_sleb128(&p);
++        }
++        decode_sleb128(&p);
++#ifdef TARGET_ARM
++        if (k > i && (data[1] & 0xf) == 0 && !uc_addr_is_exit(uc, data[0])) {
++            n++;
++        }
++#endif
++    }
++    return n;
++}
++
+ bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc, bool will_exit)
+ {
+     TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index f91c084..ffa373f 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -54,6 +54,8 @@ void restore_state_to_opc(CPUArchState *env, TranslationBlock *tb,
+  * restored and the function returns false.
+  */
+ bool cpu_restore_state(CPUState *cpu, uintptr_t searched_pc, bool will_exit);
++int uc_tb_insn_index(TranslationBlock *tb, target_ulong pc);   /* IC-705 patch 0008 */
++int uc_tb_count_after(struct uc_struct *uc, TranslationBlock *tb, int i);   /* IC-705 patch 0008 */
+ 
+ void QEMU_NORETURN cpu_loop_exit_noexc(CPUState *cpu);
+ void QEMU_NORETURN cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+@@ -313,11 +315,12 @@ struct TranslationBlock {
+ #define CF_USE_ICOUNT  0x00020000
+ #define CF_INVALID     0x00040000 /* TB is stale. Set with @jmp_lock held */
+ #define CF_PARALLEL    0x00080000 /* Generate code for a parallel context */
++#define CF_UC_SHORT    0x00100000 /* IC-705 patch 0008: a block cut to the count left (CF_COUNT_MASK) */
+ #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
+ #define CF_CLUSTER_SHIFT 24
+ /* cflags' mask for hashing/comparison */
+ #define CF_HASH_MASK   \
+-    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | CF_CLUSTER_MASK)
++    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | CF_CLUSTER_MASK | CF_UC_SHORT)
+ 
+     /* Per-vCPU dynamic tracing state used to generate this TB */
+     uint32_t trace_vcpu_dstate;
+diff --git a/qemu/include/exec/gen-icount.h b/qemu/include/exec/gen-icount.h
+index 8b484cb..d121bc4 100644
+--- a/qemu/include/exec/gen-icount.h
++++ b/qemu/include/exec/gen-icount.h
+@@ -34,6 +34,10 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
+     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
++    // IC-705 patch 0008
++    tcg_ctx->uc->count_op_total = NULL;
++    tcg_ctx->uc->count_op_b = NULL;
++    tcg_ctx->uc->count_nonit = 0;
+     // Unicorn:
+     //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
+     //    because it marks the end of BB
+@@ -56,6 +60,15 @@ static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num
+          * the actual insn count.  */
+         tcg_set_insn_param(tcg_ctx->icount_start_insn, 1, num_insns);
+     }
++    // IC-705 patch 0008: the block's numbers of instructions (gen_uc_count_block)
++    if (tcg_ctx->uc->count_op_total) {
++        tcg_set_insn_param((TCGOp *)tcg_ctx->uc->count_op_total, 1, num_insns);
++        tcg_ctx->uc->count_op_total = NULL;
++    }
++    if (tcg_ctx->uc->count_op_b) {
++        tcg_set_insn_param((TCGOp *)tcg_ctx->uc->count_op_b, 1, tcg_ctx->uc->count_nonit);
++        tcg_ctx->uc->count_op_b = NULL;
++    }
+ 
+     tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
+ }
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index 0c3ef9c..494d780 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -1576,6 +1576,7 @@ bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, un
+ 
+ void check_exit_request(TCGContext *tcg_ctx);
+ void gen_uc_count(TCGContext *tcg_ctx, bool in_it);   /* IC-705 patch 0005 */
++void gen_uc_count_block(TCGContext *tcg_ctx, void *tb, bool in_it, bool short_tb);   /* IC-705 patch 0008 */
+ 
+ void tcg_dump_ops(TCGContext *s, bool have_prefs, const char *headline);
+ 
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index 41b158a..37bbb84 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -10953,9 +10953,12 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
+         // the callback might want to stop emulation immediately
+         check_exit_request(tcg_ctx);
+     } else if (s->uc->count_mode == 2) {
+-        // IC-705 patch 0005: the count without a hook (PC synced as above)
++        // IC-705 patch 0005: the count without a hook (PC synced as above); 0008: once per block
+         gen_set_pc_im(s, s->pc_curr);
+-        gen_uc_count(tcg_ctx, false);
++        if (s->base.num_insns == 1) {
++            gen_uc_count_block(tcg_ctx, s->base.tb, false, (tb_cflags(s->base.tb) & CF_UC_SHORT) != 0);
++        }
++        s->uc->count_nonit++;
+     }
+ 
+     if (cond == 0xf) {
+@@ -11575,6 +11578,14 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     }
+     dc->insn = insn;
+ 
++    // IC-705 patch 0008: the block's count, before the condition skip of an instruction in an IT block
++    if (uc->count_mode == 2 && dc->base.num_insns == 1
++        && !HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->pc_curr)) {
++        gen_set_pc_im(dc, dc->pc_curr);
++        gen_uc_count_block(tcg_ctx, dc->base.tb, dc->condexec_mask != 0,
++                           (tb_cflags(dc->base.tb) & CF_UC_SHORT) != 0);
++    }
++
+     if (dc->condexec_mask && !thumb_insn_is_unconditional(dc, insn)) {
+         uint32_t cond = dc->condexec_cond;
+ 
+@@ -11608,9 +11619,15 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         // the callback might want to stop emulation immediately
+         check_exit_request(tcg_ctx);
+     } else if (uc->count_mode == 2) {
+-        // IC-705 patch 0005: the count without a hook (PC synced as above; in an IT block no stop)
++        // IC-705 patch 0005: the count without a hook (PC synced as above; in an IT block no stop);
++        // 0008: outside IT blocks once per block (above), inside as 0005 (after the condition skip: a
++        // condition-failed instruction is not counted, and a pending stop is withdrawn)
+         gen_set_pc_im(dc, dc->base.pc_next - insn_size);
+-        gen_uc_count(tcg_ctx, uc->no_exit_request);
++        if (uc->no_exit_request) {
++            gen_uc_count(tcg_ctx, true);
++        } else {
++            uc->count_nonit++;
++        }
+     }
+ 
+     tcg_ctx->pc_start = dc->base.pc_next - insn_size;
+@@ -11632,6 +11649,13 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     arm_post_translate_insn(dc);
+ 
++    /* IC-705 patch 0008: a block cut to the count left goes on to the end of an IT block (0005 stops at the
++       first instruction after it) */
++    if ((tb_cflags(dc->base.tb) & CF_UC_SHORT) && dc->condexec_mask
++        && dc->base.num_insns >= dc->base.max_insns) {
++        dc->base.max_insns = dc->base.num_insns + 1;
++    }
++
+     /* Thumb is a variable-length ISA.  Stop translation when the next insn
+      * will touch a new page.  This ensures that prefetch aborts occur at
+      * the right place.
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index 742e6fa..287606a 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2873,6 +2873,56 @@ void gen_uc_count(TCGContext *tcg_ctx, bool in_it)
+     gen_set_label(tcg_ctx, l);
+ }
+ 
++/* IC-705 patch 0008: the count of a block's instructions outside IT blocks, at its first instruction
++ * (after insn_start). total (all its instructions) and nb (those outside IT blocks) are placeholders that
++ * gen_tb_end fills in. A short block (CF_UC_SHORT) runs only when its count is needed: no check. Then the
++ * block is the running one (count_tb), for the instructions to give back if it is left in the middle. */
++void gen_uc_count_block(TCGContext *tcg_ctx, void *tb, bool in_it, bool short_tb)
++{
++    struct uc_struct *uc = tcg_ctx->uc;
++    TCGv_ptr p2, pt;
++    TCGv_i64 v2, tv, nb;
++
++    if (!short_tb) {
++        TCGLabel *l = gen_new_label(tcg_ctx);
++        TCGv_i64 total = tcg_temp_local_new_i64(tcg_ctx);
++        TCGv_ptr p1 = tcg_const_ptr(tcg_ctx, &uc->count_left);
++        TCGv_i64 v1 = tcg_temp_new_i64(tcg_ctx);
++        TCGv_ptr puc;
++        TCGv_i32 it;
++
++        tcg_gen_movi_i64(tcg_ctx, total, 0x7fff);
++        uc->count_op_total = tcg_last_op(tcg_ctx);
++        tcg_gen_ld_i64(tcg_ctx, v1, p1, 0);
++        tcg_gen_brcond_i64(tcg_ctx, TCG_COND_GE, v1, total, l);
++        tcg_temp_free_i64(tcg_ctx, v1);
++        tcg_temp_free_ptr(tcg_ctx, p1);
++        puc = tcg_const_ptr(tcg_ctx, uc);
++        it = tcg_const_i32(tcg_ctx, in_it ? 1 : 0);
++        gen_helper_uc_count_block(tcg_ctx, puc, total, it);
++        tcg_temp_free_i32(tcg_ctx, it);
++        tcg_temp_free_ptr(tcg_ctx, puc);
++        tcg_temp_free_i64(tcg_ctx, total);
++        gen_set_label(tcg_ctx, l);
++    }
++    nb = tcg_temp_new_i64(tcg_ctx);
++    tcg_gen_movi_i64(tcg_ctx, nb, 0x7fff);
++    uc->count_op_b = tcg_last_op(tcg_ctx);
++    p2 = tcg_const_ptr(tcg_ctx, &uc->count_left);
++    v2 = tcg_temp_new_i64(tcg_ctx);
++    tcg_gen_ld_i64(tcg_ctx, v2, p2, 0);
++    tcg_gen_sub_i64(tcg_ctx, v2, v2, nb);
++    tcg_gen_st_i64(tcg_ctx, v2, p2, 0);
++    tcg_temp_free_i64(tcg_ctx, v2);
++    tcg_temp_free_ptr(tcg_ctx, p2);
++    tcg_temp_free_i64(tcg_ctx, nb);
++    pt = tcg_const_ptr(tcg_ctx, &uc->count_tb);
++    tv = tcg_const_i64(tcg_ctx, (int64_t)(uintptr_t)tb);
++    tcg_gen_st_i64(tcg_ctx, tv, pt, 0);
++    tcg_temp_free_i64(tcg_ctx, tv);
++    tcg_temp_free_ptr(tcg_ctx, pt);
++}
++
+ // Unicorn engine
+ // check if the last memory access was invalid
+ // if so, we jump to the block epilogue to quit immediately.
+diff --git a/uc.c b/uc.c
+index 86c520c..1f5440b 100644
+--- a/uc.c
++++ b/uc.c
+@@ -1202,6 +1202,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+ 
+     uc->emu_count = count;
+     uc->count_unified = false;
++    uc->count_tb = NULL;            // IC-705 patch 0008
++    uc->count_short = 0;
+     uc->access_depth = 0;     // IC-705 patch 0006
+     // IC-705 patch 0005: when nothing else hooks UC_HOOK_CODE (ARM only), the count is compiled into
+     // the translated code (no helper call per instruction). Blocks translated one way are flushed
+@@ -1287,6 +1289,14 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+     return err;
+ }
+ 
++// IC-705 patch 0008: out[0] mid-block exits whose instruction was not found (must stay 0), out[1] short blocks run
++UNICORN_EXPORT
++void uc_ic705_count_stats(uc_engine *uc, uint64_t *out)
++{
++    out[0] = uc->count_lost;
++    out[1] = uc->count_shorts;
++}
++
+ UNICORN_EXPORT
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
