@@ -36,6 +36,7 @@ typedef int (*rza_mrd_fn)(void *uc, uint64_t addr, void *buf, size_t n);        
 typedef int (*rza_mwr_fn)(void *uc, uint64_t addr, const void *buf, size_t n);    /* uc_mem_write */
 
 typedef struct { uint32_t addr; uint8_t kind, size; uint64_t value; } rza_log_ent;   /* kind 0 = R, 1 = W */
+typedef int64_t (*rza_ext_fn)(void *ctx, int arg);                              /* rza_gate_set_ext */
 
 RZA_EXPORT rza_bus *rza_create(int nwin, const uint32_t *base, const uint32_t *size);
 RZA_EXPORT void rza_destroy(rza_bus *b);
@@ -180,6 +181,7 @@ RZA_EXPORT uint64_t rza_dmac_fastn(rza_bus *b);
 RZA_EXPORT void rza_gate_read_range(rza_bus *b, int g, uint32_t lo, uint32_t hi);   /* C-2.13 stage 3 */
 RZA_EXPORT int rza_gate_part(rza_bus *b, int lo, int hi);
 RZA_EXPORT void rza_gate_set_pre(rza_bus *b, int pre);
+RZA_EXPORT void rza_gate_set_ext(rza_bus *b, int g, rza_ext_fn fn, void *ctx, int arg);
 RZA_EXPORT int rza_gate_pre(rza_bus *b);
 RZA_EXPORT void rza_gate_pre_run(rza_bus *b);
 /* C-2.3: continuous DMA streams and the SSIF transmit frames */

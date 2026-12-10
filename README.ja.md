@@ -21,6 +21,7 @@
 | **初期化済みの EEPROM の像** `work/eeprom_after_init.bin`（256 KiB） | エミュレーターで 1 回、初回の起動をして利用者が作る（下の 4） | `work/` | 初回起動の初期化の後の、無線機の設定の記憶。ファームウェアから作ったもの。手元だけに置く |
 | Windows 10/11 x64、Python 3.14 | python.org | | ほかの OS は試していない（「未確認のこと」） |
 | Python のパッケージ | PyPI（`requirements.txt`） | `.venv/` | Unicorn、Capstone、dill、NumPy、Pillow、ziglang（C の部品を初回に組み立てるコンパイラー） |
+| 任意：**サブ CPU のフラッシュの像** `work/subcpu_flash.bin` | 利用者が用意する（上の像と同じ） | `work/` | 64 KiB（65,536 バイト）：無線機のサブ CPU（STM32L051。前面パネルと電源を受け持つ）のフラッシュの中身を、そのチップが 0x08000000 に見る形で（先頭が割り込みベクターの表）。サブ CPU の本物のファームウェアを動かすときだけ使います（5 の「本物のサブ CPU」）。**無くても、これまでどおり動きます**（サブ CPU はモデルが代わりをします）。コミットしないでください。 |
 | 任意：Visual Studio 2022（「C++ によるデスクトップ開発」。clang で組むなら「C++ Clang tools for Windows」も）、Git | Microsoft | | 速い、直した Unicorn を作るときだけ（6） |
 
 ### ファームウェアの版
@@ -101,6 +102,22 @@ EEPROM は、動かす版の像で作ってください。版を替えたら作�
 .venv\Scripts\python -m emu_unicorn.bootcheck work\705J140.flash.bin --eeprom work\eeprom_after_init.bin --spi4 work\705J140\part_a.img --at 3600000000 --at 5100000000 --shot work\shot
 ```
 
+### 本物のサブ CPU（任意）
+
+ふだんは、サブ CPU（前面パネルと電源スイッチの裏のチップ）は、メインのファームウェアからの見え方を真似たモデルです。起動とキーの受け付けには、これで足ります。サブ CPU のフラッシュの像（1）があれば、代わりにサブ CPU 自身のファームウェアを、そのチップのモデル（Cortex-M0+ と、そのコードが使う周辺）の上で動かし、実機と同じようにメイン CPU とつなげます。キーは、サブ CPU の A/D のキーの分圧を通ります。像が無ければ何も変わらず、モデルを使います。
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.gui work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin --subcpu
+```
+
+`--subcpu` は `work\subcpu_flash.bin` を使います（後ろにパスを書けば、そのファイル）。電源の入っていない状態からの起動では、2 つの CPU を電源投入から一緒に動かします。`--sub-switch` を付けると、モデルで起動して、メイン画面で本物のサブ CPU に入れ替えます（速い。ただし起動のときのやり取りはモデルのもの）。両方で起動した状態を `--load` 用に保存するには（約 15 秒）：
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.sublink work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin --save work\snap_main_sub.bin
+```
+
+私たちが知っているサブ CPU のファームウェアは、海外版の更新ファイルに入っているもの（1.20-E00）だけです。日本語版の更新ファイルには入っていません（日本語版の無線機のサブ CPU は、自分のファームウェアを持ったままです）。日本語版のメインのファームウェアは、版の 5 文字目が「J」のサブ CPU しか受け付けないので、つなぎの部分がメインに「1.20-J00」と渡します（`--sub-letter none` で、サブ CPU が送るとおりに渡します）。サービス（`emu_unicorn/service.py`）では、`boot` に `"subcpu": true` か像のパスを書くか、環境変数 `IC705_SUBCPU` を使います。
+
 ### SD カード
 
 無線機の SD カードは、像のファイルです。ウィンドウでは、Settings の「SD card in the slot」で `work\emu_gui_sd.img` を使います。無ければ、次に電源を入れたときに作ります（4 GiB の FAT32 のカード。このプログラムが形式を作る。疎なファイルなので、NTFS のディスクでは書くまで数 MB しか取らない）。ウィンドウを使わないときは、`emu_unicorn.run` の `--sd <ファイル>` で、好きなファイル名で同じことをします。Settings の「Copy opening pictures (.bmp) from a folder to the card...」は、絵を `IC-705/OpeningPicture` に写します。ほかのファイルは、どのエミュレーターもカードを使っていないときに、像の道具で出し入れします。
@@ -171,7 +188,7 @@ work\unicorn\build.bat patched
 | **受信部**（RF、ミキサー、復調、実際の信号による S メーター） | **エミュレートしない**。信号は受からない。ファームウェアの受信音の入り口に、ファイルから音のサンプルを入れることはできる |
 | **送信部**（PTT、送信出力、変調、アンテナ） | **エミュレートせず、機能も無い**。PTT も送信の操作も無く、何も送信しない。ファームウェアが送り出す音は、ファイルに記録するだけ |
 | DSP／FPGA の信号処理 | **エミュレートしない**。起動に要るやり取り（版の問い合わせなど）に答えるだけ |
-| サブ CPU（前面パネル、電源） | ファームウェアからの見え方のモデルに置き換え（起動とキーの受け付けに足りる分）。電池と充電の状態は決まった値 |
+| サブ CPU（前面パネル、電源） | ファームウェアからの見え方のモデルに置き換え（起動とキーの受け付けに足りる分）。電池と充電の状態は決まった値。**任意**：利用者が用意したサブ CPU のフラッシュの像があれば、代わりにサブ CPU 自身のファームウェアを、そのチップ（STM32L051）のモデルの上で動かす（5 の「本物のサブ CPU」） |
 | **Bluetooth** | **エミュレートしない** |
 | **無線 LAN（Wi-Fi）** | **エミュレートしない** |
 | **USB**（音声、シリアル、USB の CI-V）と **CI-V** の端子 | **エミュレートしない** |

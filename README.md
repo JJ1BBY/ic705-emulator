@@ -36,6 +36,7 @@ commands of this README use for Japanese 1.40; for another version use names of 
 | **Initialised EEPROM image** `work/eeprom_after_init.bin` (256 KiB) | Made by you: one first boot in the emulator (step 4 below) | `work/` | The radio's settings memory after its first-boot initialisation. Derived from the firmware: keep it local. |
 | Windows 10/11 x64, Python 3.14 | python.org | | Other systems are not tested (see "Not verified"). |
 | Python packages | PyPI (`requirements.txt`) | `.venv/` | Unicorn, Capstone, dill, NumPy, Pillow, ziglang (the C compiler that builds the C parts on first use). |
+| Optional: **sub-CPU flash image** `work/subcpu_flash.bin` | Prepared by you, like the images above | `work/` | 64 KiB (65,536 bytes): the flash of the radio's sub-CPU (STM32L051, front panel and power) as that chip sees it at 0x08000000, starting with its vector table. Only for running the real sub-CPU firmware (section 5, "Real sub-CPU"). **Without it the emulator works as before**, with a model of the sub-CPU in its place. Never commit it. |
 | Optional: Visual Studio 2022 with "Desktop development with C++" (and "C++ Clang tools for Windows" for the clang build), Git | Microsoft | | Only for the faster, patched Unicorn (section 6). |
 
 ### Firmware versions
@@ -136,6 +137,34 @@ warnings; `--shot` writes PNGs):
 ```powershell
 .venv\Scripts\python -m emu_unicorn.bootcheck work\705J140.flash.bin --eeprom work\eeprom_after_init.bin --spi4 work\705J140\part_a.img --at 3600000000 --at 5100000000 --shot work\shot
 ```
+
+### Real sub-CPU (optional)
+
+By default the sub-CPU (the chip behind the front panel and the power switch) is a model of how the
+main firmware sees it: enough to boot and to take keys. With a sub-CPU flash image (section 1) the
+emulator can run the sub-CPU's own firmware instead, on a model of that chip (Cortex-M0+ and the
+peripherals its code uses), linked to the main CPU as on the radio; the keys then go through its
+A/D key ladders. Without the image nothing changes: the model is used.
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.gui work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin --subcpu
+```
+
+`--subcpu` takes `work\subcpu_flash.bin` (or a path given after it). A cold boot then boots both CPUs
+from power-on; `--sub-switch` boots with the model and puts the real sub-CPU in its place at the main
+screen (quicker; the start-up exchange is then the model's). To save a machine booted with both for
+`--load` (about 15 s):
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.sublink work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin --save work\snap_main_sub.bin
+```
+
+The only sub-CPU firmware we know of is that of the export firmware's update file (1.20-E00); the
+Japanese update files carry none, since the Japanese radio's sub-CPU keeps its own. The Japanese main
+firmware accepts a sub-CPU only when the fifth character of its version is "J", so the link gives
+the main "1.20-J00" (`--sub-letter none` passes the version as the sub sends it). The service
+(`emu_unicorn/service.py`) takes `"subcpu": true` or an image path in `boot`, or the environment
+variable `IC705_SUBCPU`.
 
 ### SD card
 
@@ -246,7 +275,7 @@ a simple stand-in.
 | **Receiver** (RF, mixers, demodulation, S-meter from a real signal) | **Not emulated.** No signal is received. You can feed audio samples into the firmware's receive-audio input from a file |
 | **Transmitter** (PTT, RF power, modulation, antenna) | **Not emulated and not present.** There is no PTT and no transmit control; nothing transmits. Audio the firmware would send is only recorded to a file |
 | DSP / FPGA signal processing | **Not emulated.** Only the handshakes the firmware needs to start (for example the version query) are answered |
-| Sub-CPU (front panel, power) | Replaced by a model of how the firmware sees it (enough to boot and take keys); battery and charging states are fixed values |
+| Sub-CPU (front panel, power) | Replaced by a model of how the firmware sees it (enough to boot and take keys); battery and charging states are fixed values. **Optional**: with a sub-CPU flash image you prepared, the sub-CPU's own firmware runs on a model of its chip (STM32L051) instead (section 5, "Real sub-CPU") |
 | **Bluetooth** | **Not emulated** |
 | **Wireless LAN (Wi-Fi)** | **Not emulated** |
 | **USB** (audio, serial, CI-V over USB) and the **CI-V** jack | **Not emulated** |
