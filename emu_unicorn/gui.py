@@ -22,6 +22,15 @@ work/emu_gui.json; the radio takes both from the GPS sentences), and keeping
 the emulated radio's SET items between runs (its EEPROM image goes to
 work/emu_gui_eeprom.bin when the machine is switched off, reset or the window
 closed, and is loaded at the next cold boot instead of --eeprom's file).
+Real sub-CPU (opt-in): --subcpu puts the sub-CPU firmware (a flash image you
+prepared, work/subcpu_flash.bin by default; README) on the panel link instead of the inferred model, so
+the keys go through its A/D key ladders. A cold boot then boots both. With
+--load a snapshot made with the sub (python -m emu_unicorn.sublink ...) brings the sub back, even without --subcpu; a snapshot
+made with the inferred model gets the real sub-CPU in the model's place
+(sublink.switch_in: quick, but the start-up exchange was the model's).
+--subcpu --sub-switch does the same on a cold boot: the inferred model boots
+the main and the real sub-CPU takes its place at the main screen (5.1e9
+instructions, or the number given; again at every power-on).
 Speed: 1x holds the emulated clock to the PC's (where the PC is fast enough),
 or fastest. "Long press" also makes one click on the screen a touch of 1 s. The emulation runs in a worker thread; all model changes are queued
 and applied between slices.
@@ -35,6 +44,7 @@ import json
 import math
 import queue
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -116,6 +126,10 @@ class Emulator(threading.Thread):
         self.realtime = True            # Settings: hold the emulated clock to the PC's (1x), or run flat out
         self.keep_eeprom = False        # Settings: the EEPROM image is written when the machine goes
         self.use_card = False           # Settings: this window's card image is in the slot
+        # --sub-switch: (instructions after power-on, fn(m)): the real sub-CPU takes the inferred
+        # model's place once the machine has run that far (at every power-on)
+        self.sub_switch: tuple[int, object] | None = None
+        self.switched = False
 
     def do(self, fn) -> None:
         self.actions.put(fn)
@@ -129,6 +143,7 @@ class Emulator(threading.Thread):
         for ch in (4, 5, 6):
             self.m.bus.adc.values[ch] = LADDER_IDLE
         self.start_steps = self.m.steps_done
+        self.switched = False
         self.running.set()
 
     def save_eeprom(self) -> None:
@@ -220,6 +235,11 @@ class Emulator(threading.Thread):
             if self.release_power_at and m.steps_done - self.start_steps >= self.release_power_at:
                 m.bus.ports.inputs[3] |= 1 << 9          # the user lets go of POWER
                 self.release_power_at = 0
+            if self.sub_switch and not self.switched and m.steps_done - self.start_steps >= self.sub_switch[0]:
+                self.switched = True
+                self.status = "switching to the real sub-CPU"
+                self.sub_switch[1](m)
+                pace = None
             r = m.run(SLICE)
             if self.realtime:
                 wall = time.perf_counter()
@@ -249,7 +269,8 @@ class Emulator(threading.Thread):
                 emu_s = m.bus.ticks / P0_HZ
                 speed = rate / (P0_HZ * UnicornMachine.INSNS_PER_TICK)
                 self.status = (f"{m.steps_done / 1e9:.2f} G instructions, emulated {emu_s:.1f} s, "
-                               f"{rate / 1e6:.1f} M/s ({speed:.2f}x)")
+                               f"{rate / 1e6:.1f} M/s ({speed:.2f}x)"
+                               + (", real sub-CPU" if type(m.bus.panel).__name__ == "SubCpuLink" else ""))
 
 
 class Window:
@@ -731,7 +752,19 @@ def main(argv=None) -> int:
     ap.add_argument("--spi4", type=Path, help="part_a image for the SPI flash on RSPI4")
     ap.add_argument("--scale", type=int, default=2)
     ap.add_argument("--sd", type=Path, help="SD card image (created as a 4 GiB FAT32 card if missing)")
+    ap.add_argument("--subcpu", nargs="?", const="", default=None, metavar="IMAGE",
+                    help="the real sub-CPU on the panel link (its 64 KiB flash image, default work/subcpu_flash.bin)")
+    ap.add_argument("--sub-switch", nargs="?", type=float, const=0, default=None, metavar="INSTRUCTIONS",
+                    help="with --subcpu and a cold boot: boot with the inferred model and put the real "
+                         "sub-CPU in its place after this many instructions (default: at the main screen, "
+                         "5.1e9); much quicker than booting with the sub")
+    ap.add_argument("--sub-letter", default="J",
+                    help="version letter the main is given with --subcpu ('J', default; 'none' = as sent)")
     a = ap.parse_args(argv)
+    sub_image = None
+    if a.subcpu is not None:
+        from emu_unicorn import sublink
+        sub_image = sublink.sub_flash(a.subcpu or None)
     flash = a.flash.read_bytes()
     spi4 = a.spi4.read_bytes() if a.spi4 else None
 
@@ -757,11 +790,26 @@ def main(argv=None) -> int:
             insert_sd(m, a.sd)
         elif emu_ref and emu_ref[0].use_card and SD_CARD.exists():
             insert_sd(m, SD_CARD)
+        if sub_image is not None:
+            from emu_unicorn import sublink
+            letter = None if a.sub_letter.lower() == "none" else a.sub_letter
+            if a.load:
+                if not sublink.has_sub(m):           # made with the inferred model: switch it in here
+                    print(f"--subcpu: {a.load} was made with the inferred model; the real sub-CPU takes "
+                          "its place now (sublink.switch_in)", file=sys.stderr)
+                    sublink.switch_in(m, sub_image, version_letter=letter)
+            elif a.sub_switch is None:
+                sublink.attach(m, sub_image, version_letter=letter)
         return m
 
     # cold boot: hold POWER (P3_9 low, as at reset) for about 1.5 s of emulated time
     emu = Emulator(make_machine, release_power_at=0 if a.load else 600_000_000)
     emu_ref.append(emu)
+    if sub_image is not None and a.sub_switch is not None and not a.load:
+        from emu_unicorn import sublink
+        letter = None if a.sub_letter.lower() == "none" else a.sub_letter
+        at = int(a.sub_switch) or sublink.BOOT_STEPS
+        emu.sub_switch = (at, lambda m: sublink.switch_in(m, sub_image, version_letter=letter))
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
         emu.keep_eeprom = bool(saved.get("keep_eeprom", False))

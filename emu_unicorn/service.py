@@ -4,7 +4,16 @@ drives it does not import Unicorn (or anything GPL); it starts this program and
 talks to it with one JSON object per line on stdin/stdout:
 
     {"cmd": "boot", "flash": "...", "eeprom": "...", "spi4": "...", "steps": 5100000000, "sd": "card.img"}
+        optional "subcpu": true (or the path of a sub-CPU flash image): the real sub-CPU firmware on
+        the panel link instead of the inferred model (emu_unicorn/sublink.py; default image
+        work/subcpu_flash.bin, prepared by you: see README), with "sub_letter": "J" (default) or
+        "none" (the version letter the main is given). Without "subcpu" the environment variable
+        IC705_SUBCPU ("1" or an image path) decides. "sub_switch": true (or IC705_SUB_SWITCH=1)
+        boots with the inferred model and puts the real sub-CPU in its place at the end of the
+        boot (sublink.switch_in: about as quick as the model's boot, but the start-up exchange is
+        the model's)
     {"cmd": "load", "flash": "...", "spi4": "...", "snapshot": "..."}
+        (a snapshot saved with the real sub-CPU brings it back with it)
     {"cmd": "save", "snapshot": "..."}
     {"cmd": "run", "ms": 500}                 (emulated milliseconds)
     {"cmd": "key", "name": "MENU", "ms": 150} (press, hold, release)
@@ -34,6 +43,7 @@ Nothing here transmits; there is no PTT command (transmit audio is only kept).
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -85,8 +95,18 @@ class Service:
             for k in ("fix", "lat", "lon"):
                 if k in a["gps"]:
                     setattr(m.bus.gps, k, a["gps"][k])
+        sub = a.get("subcpu", os.environ.get("IC705_SUBCPU", ""))
+        switch = bool(a.get("sub_switch", os.environ.get("IC705_SUB_SWITCH", "") not in ("", "0")))
+        sub_args = None
+        if sub not in (None, False, "", "0"):     # the real sub-CPU on the link (opt-in)
+            from emu_unicorn import sublink
+            letter = a.get("sub_letter", sublink.DEFAULT_LETTER)
+            sub_args = (sublink.sub_flash(sub if isinstance(sub, str) and sub != "1" else None),
+                        None if str(letter).lower() == "none" else letter)
+            if not switch:                        # from power-on (else: after the boot, switch_in)
+                sublink.attach(m, sub_args[0], version_letter=sub_args[1])
         for name in a.get("hold", []):            # keys held from power-on
-            if not m.bus.panel.status:
+            if hasattr(m.bus.panel, "default_status") and not m.bus.panel.status:
                 m.bus.panel.status = m.bus.panel.default_status()
             m.bus.panel.press_key(*KEYS[name])
         self.m = m
@@ -99,6 +119,9 @@ class Service:
                 raise RuntimeError(f"boot stopped: {r['status']} at {r['pc']:#x}")
         if a.get("hold"):
             m.bus.panel.release_keys()
+        if sub_args is not None and switch:
+            from emu_unicorn import sublink
+            sublink.switch_in(m, sub_args[0], version_letter=sub_args[1])
         return self.cmd_status(a)
 
     def cmd_load(self, a: dict) -> dict:
@@ -273,6 +296,7 @@ class Service:
                 "side": m.uc.mem_read(0x2038089D, 1)[0],
                 "warnings": bytes(m.uc.mem_read(0x20392F14, 4)).hex(),   # start-up warning flags (notes item 62)
                 "display": frame(m) is not None,
+                "subcpu": type(m.bus.panel).__name__ == "SubCpuLink",
                 "flash_reads_while_manual": len(m.flash_reads_while_manual)}
 
 

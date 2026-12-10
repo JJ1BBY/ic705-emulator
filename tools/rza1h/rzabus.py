@@ -132,6 +132,7 @@ def load(path: Path | None = None) -> ctypes.CDLL:
     L.rza_panel_frames_set.restype = ctypes.c_int
     L.rza_panel_set_pd.argtypes = [vp, ctypes.c_int]
     L.rza_gate_set_pre.argtypes = [vp, ctypes.c_int]
+    L.rza_gate_set_ext.argtypes = [vp, ctypes.c_int, vp, vp, ctypes.c_int]
     L.rza_gate_pre.argtypes = [vp]
     L.rza_gate_pre.restype = ctypes.c_int
     L.rza_gate_pre_run.argtypes = [vp]
@@ -2578,6 +2579,9 @@ class CBus:
             """PanelLink.update does nothing until: a CPU access of its SCIF or of port 5 (a window or
             line change), the next periodic report, or the answer to an open window (C-2.2-14)."""
             p = bus.panel
+            q = getattr(p, "quiet", None)
+            if q is not None:                             # another link model (emu_unicorn/sublink.py): its own
+                return q()
             due = p.next_report_at if p.period else INF
             if p.ready_at is None:
                 if not bus.ports.driven(*p.PORT_WINDOW) and (bus._get(p.scif.base + 0x08, 2) & 0x10) and not p.window_served:
@@ -2631,7 +2635,9 @@ class CBus:
             if self.pn_arr[PN_GATE] == 0 and not self.panel_check:
                 self.pre = 1
         else:
-            gated(bus.panel.update, bus.scif[3].base, bus.scif[3].base + 0x800, quiet_panel, "panel", pport(5))
+            # another link model may name more ranges whose CPU access wakes it (emu_unicorn/sublink.py)
+            extra = pport(5) + tuple(getattr(bus.panel, "gate_ranges", ()))
+            gated(bus.panel.update, bus.scif[3].base, bus.scif[3].base + 0x800, quiet_panel, "panel", extra)
         cmask = 0
         if getattr(self, "_hs", None) is not None and self._hs is bus.panel_hs:
             hs_due, cc3 = L.rza_hs_due, self.c            # C-2.13 stage 2: update and quiet time in C
@@ -2641,6 +2647,16 @@ class CBus:
                 cmask |= 1 << int(self.hs_arr[HS_GATE])
         else:
             gated(bus.panel_hs.update, pb + 4 * 7, pb + 4 * 7 + 4, quiet_panel_hs, "panel_hs", pport(7)[1:2])
+            # another link model whose update() and quiet time are C of another library (the real sub-CPU,
+            # emu_unicorn/sublink.py): c_gate(cb) gives the function and its context, or None
+            cg = getattr(bus.panel, "c_gate", None)
+            if callable(cg) and bus.panel_hs is bus.panel and not gate_check and self.pre == 0:
+                r = cg(self)
+                if r is not None:
+                    fn, ctx = r
+                    for g, arg in ((len(self._gate_names) - 2, 0), (len(self._gate_names) - 1, 1)):
+                        L.rza_gate_set_ext(self.c, g, fn, ctx, arg)
+                        cmask |= 1 << g
         for r in (bus.riic0, bus.riic1):
             gated(r.update, r.BASE, r.BASE + 0x400, quiet_riic(r), f"riic{r.BASE:#x}")
         fifo_update, cc = L.rza_fifo_update, self.c
@@ -2987,6 +3003,11 @@ class CBus:
         ready_at and the time) and PanelHandshake's ACK (P7_9; `low`). Their state changes only in their own
         code (RSPI byte, update, out_writes), after which _sync_pd() copies it to C."""
         from .peers import DspVersionPeer, PanelHandshake, PanelLink
+        o = getattr(fn, "__self__", None)
+        if o is not None and callable(getattr(o, "c_pull_down", None)):
+            # another model's pin whose level changes only in its own update() (emu_unicorn/sublink.py,
+            # the real sub-CPU): C keeps the level o.c_pull_down(fn) gave after the last update
+            return ("level", o)
         if getattr(fn, "__func__", None) is DspVersionPeer.level:
             return ("dsp", fn.__self__)
         if getattr(fn, "__func__", None) is PanelLink.attn_level and getattr(fn.__self__, "_fp_compare", False):
@@ -3012,6 +3033,8 @@ class CBus:
                 vals.append((o.booting, bool(o.pending), o.ready_at))
             elif kind == "panel":
                 vals.append(o.attn)
+            elif kind == "level":
+                vals.append(o.c_pull_down(fn))
             else:
                 vals.append(o.low)
         if vals == getattr(self, "_pd_last", None):
@@ -3033,6 +3056,9 @@ class CBus:
                     vb, va, at = 0, 1, o.ready_at
             elif kind == "panel":
                 v = 0 if o.attn else 1
+                vb, va, at = v, v, INF
+            elif kind == "level":
+                v = vals[i]
                 vb, va, at = v, v, INF
             else:
                 v = 0 if o.low else 1

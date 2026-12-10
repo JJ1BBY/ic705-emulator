@@ -117,6 +117,9 @@ struct rza_bus {
     uint32_t xg_lo[16], xg_hi[16];
     int64_t g_due[16];
     uint8_t g_dirty[16];
+    rza_ext_fn g_ext[16];                     /* a model in another library (rza_gate_set_ext) */
+    void *g_ext_ctx[16];
+    int g_ext_arg[16];
     uint8_t gflags[GIC_N];
     uint16_t gactive[GIC_ACTIVE_MAX];
     uint32_t nactive, gover;
@@ -1284,6 +1287,7 @@ void rza_hs_sync_pd(rza_bus *b) { hs_pd(b); }
 void rza_gate_set_cmask(rza_bus *b, uint32_t m) { b->gcmask = m; }
 static void gate_c_run(rza_bus *b, int g)
 {
+    if (b->g_ext[g]) { b->g_due[g] = b->g_ext[g](b->g_ext_ctx[g], b->g_ext_arg[g]); return; }
     if (b->dv[DV_ON] && g == b->dv[DV_GATE]) { rza_dsp_update(b); b->g_due[g] = rza_dsp_due(b); }
     else if (b->hs[HS_ON] && g == b->hs[HS_GATE]) { rza_hs_update(b); b->g_due[g] = rza_hs_due(b); }
 }
@@ -1568,8 +1572,17 @@ uint32_t rza_gate_scan_range(rza_bus *b, int first, int last)
         if (b->g_dirty[g] || t >= b->g_due[g]) { b->g_dirty[g] = 0; m |= 1u << g; }
     return m;
 }
+/* a gate whose update() and quiet time are a C function of another library (the real sub-CPU's link
+ * in the sub-CPU emulator): fn(ctx, arg) runs the update and returns the tick it is due next. Its
+ * bit in the C mask (rza_gate_set_cmask) lets the slice loop run it without Python. fn NULL: none. */
+void rza_gate_set_ext(rza_bus *b, int g, rza_ext_fn fn, void *ctx, int arg)
+{
+    if (g < 0 || g >= 16) return;
+    b->g_ext[g] = fn; b->g_ext_ctx[g] = ctx; b->g_ext_arg[g] = arg;
+}
 void rza_gate_reset(rza_bus *b)
 {
+    for (int g = 0; g < 16; g++) b->g_ext[g] = NULL;
     b->ngate = 0;
     b->nxg = 0;
     b->gsplit = -1;
