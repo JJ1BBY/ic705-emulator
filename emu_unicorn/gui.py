@@ -76,6 +76,14 @@ PC_LOCATION = ("Add-Type -AssemblyName System.Device; $w = New-Object System.Dev
                "'{0} {1}' -f $c.Latitude.ToString([cultureinfo]::InvariantCulture), "
                "$c.Longitude.ToString([cultureinfo]::InvariantCulture)")
 LONG_PRESS = 1.0                   # emulated seconds for the "long press" mode (manual: about 1 s)
+# Clicks on the screen and key presses are queued and given to the machine one after another by
+# the worker (InputQueue), each pressed for at least HOLD and with GAP between two of them, so that
+# none is lost and two quick clicks never run into one. Measured on the emulator (a module that
+# logs every tap it gets): a touch is seen from 30 ms of emulated time (20 ms: never), and two
+# touches need 60 ms between them (40 ms: one touch: the firmware keeps the touch state about 50 ms
+# after the finger is up); front keys were seen with 30 ms between presses. Used with a margin:
+TOUCH_HOLD, TOUCH_GAP = 0.060, 0.120   # emulated seconds
+KEY_HOLD, KEY_GAP = MIN_PRESS, 0.060
 
 # (label, kind, data). kind "key": (row, bit) in the sub-CPU status table
 # bytes 51-52; "adc": (channel, value) while held; "power": P3_9 low while held.
@@ -98,7 +106,10 @@ KNOB_MULTI = ("MULTI", "MULTI", (0, 1))
 
 
 def frame(m: UnicornMachine) -> Image.Image | None:
-    """The visible GR2 layer as an image (RGB565 only), or None."""
+    """The visible GR2 layer as an image (RGB565 only) with the GR3 layer (where modules draw:
+    lists, panels, games) blended over it as the VDC5 shows it, or None. The blend is
+    display.overlay_np (numpy): display.overlay does each pixel in Python, a few hundred ms a frame,
+    which slowed the emulation to a few percent of 1x."""
     lay = display.layer(m.bus._get, "GR2")
     if not lay.configured or lay.fmt != 0:
         return None
@@ -108,7 +119,11 @@ def frame(m: UnicornMachine) -> Image.Image | None:
     rgb[..., 0] = (a >> 11 & 31) * 255 // 31
     rgb[..., 1] = (a >> 5 & 63) * 255 // 63
     rgb[..., 2] = (a & 31) * 255 // 31
-    return Image.fromarray(rgb, "RGB")
+    img = Image.fromarray(rgb, "RGB")
+    try:
+        return display.overlay_np(img, m.bus._get, lambda addr, n: bytes(m.uc.mem_read(addr, n)))
+    except Exception:                   # a layer set up oddly must not stop the window
+        return img
 
 
 class Emulator(threading.Thread):
@@ -273,6 +288,98 @@ class Emulator(threading.Thread):
                                + (", real sub-CPU" if type(m.bus.panel).__name__ == "SubCpuLink" else ""))
 
 
+class InputQueue:
+    """Presses (keys or the touch screen) waiting to be given to the machine, run by the worker:
+    one is down at a time; it goes up when the mouse is up and it has been down for `hold` (or
+    LONG_PRESS in long-press mode), and the next goes down `gap` later. Every press and release is
+    kept in order: a click made while the emulation is slow (or busy) is late, never lost, and two
+    quick clicks stay two. `down(m, item)`, `move(m, item)` and `up(m, item)` act on the machine;
+    an item is [kind, data, mouse up, long press]."""
+
+    STEP = int(0.002 * P0_HZ)           # how often a waiting queue is looked at (bus ticks)
+
+    def __init__(self, emu, hold: float, gap: float, down, up, move=None):
+        self.emu, self.hold, self.gap = emu, hold, gap
+        self.down_fn, self.up_fn, self.move_fn = down, up, move
+        self.q: list = []
+        self.cur = None
+        self.since = self.free_at = 0
+        self.armed = False
+
+    def _arm(self) -> None:
+        m = self.emu.m
+        if m is not None and not self.armed:
+            self.armed = True
+            self.emu.at(m.bus.ticks + self.STEP, self._tick)
+
+    def _tick(self) -> None:
+        self.armed = False
+        m = self.emu.m
+        if m is None:                   # switched off: nothing is held any more
+            self.q, self.cur = [], None
+            return
+        now = m.bus.ticks
+        if self.cur is not None:
+            c = self.cur
+            hold = LONG_PRESS if c[3] else self.hold
+            if (c[2] or c[3]) and now >= self.since + int(hold * P0_HZ):
+                self.up_fn(m, c)
+                self.cur = None
+                self.free_at = now + int(self.gap * P0_HZ)
+        if self.cur is None and self.q and now >= self.free_at:
+            self.cur = self.q.pop(0)
+            self.since = now
+            self.down_fn(m, self.cur)
+        if self.cur is not None or self.q:
+            self._arm()
+
+    # called in the worker (through Emulator.do)
+    def press(self, kind, data, long_mode: bool = False) -> None:
+        self.q.append([kind, data, False, long_mode])
+        self._arm()
+
+    def release(self) -> None:
+        for c in ([self.cur] if self.cur is not None else []) + self.q:   # the oldest still down
+            if not c[2]:
+                c[2] = True
+                break
+        self._arm()
+
+    def move(self, data) -> None:
+        """The finger moves (dragging): only while the press is the one down and nothing waits."""
+        if self.cur is not None and not self.cur[2] and not self.q and self.move_fn:
+            self.cur[1] = data
+            self.move_fn(self.emu.m, self.cur)
+
+
+def _touch_down(m, item) -> None:
+    m.bus.touch.touch(*item[1])
+
+
+def _touch_up(m, item) -> None:
+    m.bus.touch.release()
+
+
+def _key_down(m, item) -> None:
+    kind, data = item[0], item[1]
+    if kind == "key":
+        m.bus.panel.press_key(*data)
+    elif kind == "adc":
+        m.bus.adc.values[data[0]] = data[1]
+    elif kind == "power":
+        m.bus.ports.inputs[3] &= ~(1 << 9)      # P3_9 low = POWER pressed
+
+
+def _key_up(m, item) -> None:
+    kind, data = item[0], item[1]
+    if kind == "key":
+        m.bus.panel.release_keys()
+    elif kind == "adc":
+        m.bus.adc.values[data[0]] = LADDER_IDLE
+    elif kind == "power":
+        m.bus.ports.inputs[3] |= 1 << 9
+
+
 class Window:
     BODY, EDGE, KEY, KNOB = "#2b2d30", "#4a4d52", "#3a3c40", "#17181a"
 
@@ -338,7 +445,8 @@ class Window:
                        bg="#202020", fg="white", selectcolor="#3a3a3a", activebackground="#202020",
                        activeforeground="white").pack(side="left", padx=6)
         tk.Label(ctl, text="knobs: drag round or wheel = turn, click = push", bg="#202020", fg="#808080").pack(side="left", padx=6)
-        self.pressed_at: dict = {}
+        self.touches = InputQueue(emu, TOUCH_HOLD, TOUCH_GAP, _touch_down, _touch_up, _touch_down)
+        self.keys = InputQueue(emu, KEY_HOLD, KEY_GAP, _key_down, _key_up)
         # the status line has its own row and asks for no width (width=1, stretched): its text
         # changes length all the time, and must never resize the window or move the panel
         self.status = tk.Label(root, text="", bg="#202020", fg="#c0c0c0", anchor="w", width=1)
@@ -635,85 +743,28 @@ class Window:
 
     # -- input ---------------------------------------------------------------
     def press(self, kind, data) -> None:
+        """Mouse down on a key or a knob's push: queued (InputQueue); down for at least KEY_HOLD
+        of emulated time, or LONG_PRESS in long-press mode."""
         long_mode = self.long.get()                     # read Tk state here, not in the worker
-
-        def act():
-            m = self.emu.m
-            if m is None:
-                return
-            if kind == "key":
-                m.bus.panel.press_key(*data)
-            elif kind == "adc":
-                m.bus.adc.values[data[0]] = data[1]
-            elif kind == "power":
-                m.bus.ports.inputs[3] &= ~(1 << 9)      # P3_9 low = POWER pressed
-            self.pressed_at[(kind, data)] = m.bus.ticks
-            if long_mode:
-                self.emu.at(m.bus.ticks + int(LONG_PRESS * P0_HZ), lambda: self._release_now(kind, data))
-        self.emu.do(act)
+        self.emu.do(lambda: self.keys.press(kind, data, long_mode))
 
     def release(self, kind, data) -> None:
-        """Mouse up: release, but keep the key down for at least MIN_PRESS of
-        emulated time; in long-press mode the timed release does it."""
-        long_mode = self.long.get()
-
-        def act():
-            m = self.emu.m
-            if m is None or long_mode:
-                return
-            t0 = self.pressed_at.get((kind, data), m.bus.ticks)
-            due = t0 + int(MIN_PRESS * P0_HZ)
-            if m.bus.ticks >= due:
-                self._release_now(kind, data)
-            else:
-                self.emu.at(due, lambda: self._release_now(kind, data))
-        self.emu.do(act)
-
-    def _release_now(self, kind, data) -> None:
-        def act():
-            m = self.emu.m
-            if m is None:
-                return
-            if kind == "key":
-                m.bus.panel.release_keys()
-            elif kind == "adc":
-                m.bus.adc.values[data[0]] = LADDER_IDLE
-            elif kind == "power":
-                m.bus.ports.inputs[3] |= 1 << 9
-        self.emu.do(act)
+        """Mouse up: the key goes up once it has been down for KEY_HOLD (InputQueue)."""
+        self.emu.do(self.keys.release)
 
     def touch(self, e) -> None:
+        """Mouse down on the screen: a touch, queued (at least TOUCH_HOLD, TOUCH_GAP after the last
+        one; LONG_PRESS in long-press mode); dragging moves the finger of the touch that is down."""
         x = min(W - 1, max(0, e.x // self.scale))
         y = min(H - 1, max(0, e.y // self.scale))
-        long_mode = self.long.get() and e.type == tk.EventType.ButtonPress
-
-        def act():
-            m = self.emu.m
-            if m is None:
-                return
-            m.bus.touch.touch(x, y)
-            if long_mode:                               # one click = a touch of LONG_PRESS (emulated)
-                self.touch_until = m.bus.ticks + int(LONG_PRESS * P0_HZ)
-                self.emu.at(self.touch_until, m.bus.touch.release)
-            elif press:
-                # a click lasts at least MIN_PRESS of emulated time, as a key does: the worker takes
-                # the press and the release between slices, and at 1x on an idle screen (the picture
-                # preview) it sleeps up to 0.1 s between them, so a short click arrived as nothing
-                self.touch_until = m.bus.ticks + int(MIN_PRESS * P0_HZ)
-        press = e.type == tk.EventType.ButtonPress
-        self.emu.do(act)
+        if e.type == tk.EventType.ButtonPress:
+            long_mode = self.long.get()
+            self.emu.do(lambda: self.touches.press("touch", (x, y), long_mode))
+        else:
+            self.emu.do(lambda: self.touches.move((x, y)))
 
     def untouch(self, e) -> None:
-        def act():
-            m = self.emu.m
-            if m is None:
-                return
-            until = getattr(self, "touch_until", 0)
-            if m.bus.ticks >= until:
-                m.bus.touch.release()
-            elif not self.long.get():                   # too short: let go when MIN_PRESS is over
-                self.emu.at(until, m.bus.touch.release)
-        self.emu.do(act)
+        self.emu.do(self.touches.release)
 
     def toggle(self) -> None:
         self.emu.do(self.emu.power_off if self.emu.m else self.emu.power_on)
