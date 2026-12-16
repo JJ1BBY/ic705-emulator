@@ -12,8 +12,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = Path(os.environ.get("IC705_SUB_IMAGE", ROOT / "work" / "subcpu_flash.bin"))
-INIT_IMAGE = bytes([0x7E, 0x04, 0x04, 0x01, 0, 0, 0x00, 0x14, 0x10, 0x00, 0x00, 0x08, 0x00, 0x07,
-                    0xE6, 0xCC, 0xB9, 0x8D, 0x74, 0x48, 0x35, 0x19])   # as the main writes at start (14.100 MHz)
+
+
+def init_image() -> bytes:
+    """A 22-byte control image made for these tests. No byte is copied from what the main CPU's
+    firmware writes: bytes 0-10 and 12 are 0, bytes 11 and 13 carry the one-shot bits the tests
+    watch (bit 3 of 11, bits 0-1 of 13) and bit 2 of 13, which must stay, and bytes 14-21 are key
+    windows worked out from our own ladder levels (tools/stm32l0/keys.py LEVELS): the no-key
+    level, then high and low edge of each window from the top one down, the lowest window's
+    low edge being 0 (each value / 4, the unit the sub-CPU takes)."""
+    from tools.stm32l0 import keys
+    half = 40                                                     # half a window, in 10-bit steps
+    mids = [round(v * 1023) for v in keys.LEVELS]                 # the middle of each window
+    edges = [(mids[-1] + half + 1023) // 2]                       # between the top window and idle
+    for mid in reversed(mids):
+        edges += [mid + half, mid - half]
+    edges.pop()                                                   # the lowest window starts at 0
+    assert len(edges) == 8 and all(a > b > 0 for a, b in zip(edges, edges[1:])), edges
+    return bytes(11) + bytes([0x08, 0x00, 0x07]) + bytes(e // 4 for e in edges)
+
+
+INIT_IMAGE = init_image()
 
 
 class VersionLetterTests(unittest.TestCase):
