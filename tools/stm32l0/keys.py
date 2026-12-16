@@ -7,7 +7,7 @@ unasked report of status bytes 51-52 read (notes/sub-cpu-emulator.md). A key is 
 in four windows (10-bit result): 0-111, 224-303, 464-575, 752-831 (to the step size);
 values between them are no key from idle, but a key already held stays held while the
 value moves on (a slow sweep makes the windows look wider). Channel 0 has three keys. The windows are the
-main CPU's control-image bytes 14-21 (E6 CC B9 8D 74 48 35 19, x4 in 10 bits); with them at
+main CPU's control-image bytes 14-21 (each x4 in 10 bits; the values are not kept here); with them at
 0 no key is seen. Key names are the main CPU's (notes/emulator.md item 69, notes/keys.md): (row, bit) of the status bytes.
 """
 

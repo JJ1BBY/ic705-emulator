@@ -311,9 +311,9 @@ class PanelLink:
         return bytes(st)
 
     # Key matrix rows 0 and 1 are status bytes 51 and 52 (0x201214D0 decodes
-    # them; the key scanner 0x2007F010 maps row*8+bit through the table at
-    # 0x202E2986: row 0 -> 11 10 0D 05 12 03 04 06, row 1 -> 07 08 09 0C 0B
-    # 0E 0F 0A). Row 1 bit 2 (code 0x09) closes a dialog (EXIT, a guess).
+    # them; the key scanner 0x2007F010 maps row*8+bit to a key code through
+    # the table at 0x202E2986; the table is not kept here). Row 1 bit 2
+    # closes a dialog (EXIT, a guess).
     KEY_ROWS = (51, 52)
 
     def send_status(self) -> None:
