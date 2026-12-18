@@ -107,6 +107,11 @@ class UnicornMachine:
         self._cexc_mod = None
         self._cs = None
         self.exceptions: list[tuple] = []
+        # The records above are for analysis tools only (compare.py, cfast/test_cexc.py); kept
+        # only when IC705_KEEP_EXC=1 (those tools set it). Kept always they grew
+        # every machine by about 4 MB a second of emulated time (31,000 exceptions a second;
+        # 2026-12-18: the window 4.5 GB in 12 minutes, long tests 2-3 GB).
+        self.keep_exceptions = os.environ.get("IC705_KEEP_EXC") == "1"
         self.uc = uc
         if c_bus:
             from emu_unicorn.cfast import cslice
@@ -221,7 +226,8 @@ class UnicornMachine:
     def _exception(self, uc, intno, user):
         pc = uc.reg_read(A.UC_ARM_REG_PC)
         cpsr = uc.reg_read(A.UC_ARM_REG_CPSR)
-        self.exceptions.append((pc, intno, cpsr))
+        if getattr(self, "keep_exceptions", True):
+            self.exceptions.append((pc, intno, cpsr))
         if intno not in self.EXC:
             uc.emu_stop()
             return
@@ -302,7 +308,9 @@ class UnicornMachine:
     def _drain_exceptions(self) -> None:
         """Move the exceptions recorded in C into self.exceptions (in order)."""
         if self._cexc is not None:
-            self.exceptions.extend(self._cexc_mod.drain(self._cexc))
+            got = self._cexc_mod.drain(self._cexc)          # always emptied in C
+            if getattr(self, "keep_exceptions", True):
+                self.exceptions.extend(got)
 
     def _wait_hint(self, pc: int) -> int:
         """Size of the WFE/WFI at pc (0 if it is something else)."""
@@ -409,6 +417,67 @@ class UnicornMachine:
     chain_h = 0xCBF29CE484222325
 
     def run(self, steps: int, chunk: int = 5_000, stall_chunks: int = 400) -> dict:
+        r = self._run(steps, chunk, stall_chunks)
+        if not getattr(self, "keep_exceptions", True):
+            self._empty_gic_trace()
+            self._trim_serial()
+        return r
+
+    SERIAL_KEEP = 65536                 # bytes of a serial record kept before it is cut
+    PANEL_KEEP = 64                     # frames of the panel link's frames_in kept when it is cut
+
+    def _trim_serial(self) -> None:
+        """The serial models keep every byte the firmware sent (Rspi.tx, Scif.tx) and the panel link
+        every frame (frames_in): about 8.6 KB a second of emulated time, the buffers doubling (the
+        window grew 600 MB in 9 hours, 2026-12-19). Nothing reads Rspi.tx while the machine runs (its
+        peers get each byte as it goes): cut whole. A Scif.tx is read by its peers from their mark
+        `seen`: only what all of them have passed is cut and their marks moved back, and not at all
+        when something else holds it (no `seen`: e.g. emu_unicorn/sublink.py counts its length).
+        frames_in: the last PANEL_KEEP frames kept, the handshake's mark `frames_at` moved back.
+        Kept whole with IC705_KEEP_EXC=1 (the analysis tools)."""
+        bus = self.bus
+        for r in getattr(bus, "rspi", None) or ():
+            if len(r.tx) > self.SERIAL_KEEP:
+                r.tx.clear()
+        scifs = getattr(bus, "scif", None) or ()
+        if any(len(sc.tx) > self.SERIAL_KEEP for sc in scifs):
+            holders = [v for v in vars(bus).values() if getattr(v, "scif", None) is not None]
+            for sc in scifs:
+                n = len(sc.tx)
+                if n <= self.SERIAL_KEEP:
+                    continue
+                mine = [h for h in holders if h.scif is sc]
+                if any(not isinstance(getattr(h, "seen", None), int) for h in mine):
+                    continue
+                cut = min([h.seen for h in mine] + [n])
+                if cut <= self.SERIAL_KEEP // 2:
+                    continue
+                del sc.tx[:cut]
+                for h in mine:
+                    h.seen -= cut
+        panel, hs = getattr(bus, "panel", None), getattr(bus, "panel_hs", None)
+        fr = getattr(panel, "frames_in", None)
+        if fr is not None and len(fr) > 64 * self.PANEL_KEEP and type(panel).__module__.startswith("tools.rza1h"):
+            n = len(fr)
+            keep = list(fr)[-self.PANEL_KEEP:]
+            panel.frames_in = keep
+            if hs is not None and isinstance(getattr(hs, "frames_at", None), int):
+                hs.frames_at = max(0, hs.frames_at - (n - len(keep)))
+
+    def _empty_gic_trace(self) -> None:
+        """The GIC's record of every raise / ack / eoi (gic.trace; read by compare.py, which sets
+        IC705_KEEP_EXC=1). About 60,000 entries a second of emulated time
+        (1 MB); kept it grew the window to 4.8 GB in 38 minutes and then took 4 GB more at once
+        (the C buffer doubles, 2026-12-18)."""
+        g = getattr(self.bus, "gic", None)
+        cb = getattr(g, "_cb", None)
+        if cb is not None and getattr(cb, "c", None):
+            if cb.L.rza_gic_trace_count(cb.c):
+                cb.L.rza_gic_trace_clear(cb.c)
+        elif g is not None and isinstance(getattr(g, "trace", None), list):
+            g.trace.clear()
+
+    def _run(self, steps: int, chunk: int = 5_000, stall_chunks: int = 400) -> dict:
         if self._cs is not None:
             return self._cs.run(steps, chunk, stall_chunks)
         pc = self.pc() if self.resume else M.RESET_PC

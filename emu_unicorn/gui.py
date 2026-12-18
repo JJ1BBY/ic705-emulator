@@ -256,6 +256,13 @@ class Emulator(threading.Thread):
                 self.sub_switch[1](m)
                 pace = None
             r = m.run(SLICE)
+            # records the machine keeps for analysis tools (compare.py), never read
+            # here: every exception taken (about 31,000 a second, 4 MB) and every DMA transfer.
+            # Unemptied they grew the window by 4 MB a second (2026-12-18: 4.5 GB in 12 minutes)
+            m.exceptions.clear()
+            tr = getattr(getattr(m.bus, "dmac", None), "transfers", None)
+            if tr is not None:
+                tr.clear()
             if self.realtime:
                 wall = time.perf_counter()
                 if pace is None or pace[2] is not m:

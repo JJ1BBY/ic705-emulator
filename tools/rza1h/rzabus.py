@@ -2348,6 +2348,9 @@ class CBus:
             ch, src, dst, k = struct.unpack_from("<BIII", raw, i)
             tr.append((ch, src, dst, raw[i + 13:i + 13 + k]))
             i += 13 + k
+        trim = getattr(owner, "_trim", None)                # the record kept short (Dmac._trim)
+        if trim is not None:
+            trim()
 
     def _dm_checked(self, n: int, base: int, v: int) -> None:
         """IC705_C_DMAC_FAST_CHECK: Dmac._ctrl as before, compared with what C would have done."""

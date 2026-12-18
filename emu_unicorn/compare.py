@@ -34,6 +34,10 @@ Usage (venv Python, from the repository root):
 """
 from __future__ import annotations
 
+import os as _os
+_os.environ.setdefault("IC705_KEEP_EXC", "1")   # this tool reads m.exceptions (emu_unicorn/run.py)
+_os.environ.setdefault("IC705_KEEP_DMA", "1")   # and hashes m.bus.dmac.transfers (tools/rza1h/machine.py Dmac._trim)
+
 import argparse
 import collections
 import hashlib
