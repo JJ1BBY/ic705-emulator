@@ -7,6 +7,9 @@ every SCTLR.TE / SCTLR.V combination, from several modes.
 """
 from __future__ import annotations
 
+import os as _os
+_os.environ.setdefault("IC705_KEEP_EXC", "1")   # this tool reads m.exceptions (emu_unicorn/run.py)
+
 import types
 import unittest
 

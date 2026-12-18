@@ -7,6 +7,7 @@ No CPU emulator is imported here.
 
 from __future__ import annotations
 
+import os
 import struct
 
 import collections
@@ -915,6 +916,18 @@ class Dmac:
     and DMAINTn (GIC ID 41 + n) is raised. Request sources and transfer
     sizes other than bytes are not modelled."""
 
+    TRIM = 1024
+
+    def _trim(self) -> None:
+        """Dmac.transfers is a record for tools (compare.py, rzabus's DMAC_FAST_CHECK). Unless
+        IC705_KEEP_DMA=1 or IC705_C_DMAC_FAST_CHECK=1, only the last transfer is kept once there
+        are TRIM: kept whole it grew every machine for as long as it ran (2026-12-18). Emptied in
+        place: it stays the same list (rzabus checks its type)."""
+        tr = self.transfers
+        if len(tr) > self.TRIM and os.environ.get("IC705_KEEP_DMA") != "1" \
+                and os.environ.get("IC705_C_DMAC_FAST_CHECK") != "1":
+            del tr[:-1]
+
     def __init__(self, bus: Bus):
         self.bus = bus
         self.transfers: list[tuple[int, int, int, bytes]] = []
@@ -982,6 +995,7 @@ class Dmac:
             data = bytes(self.bus.mem_read(src, count))
             self.bus.sdhi.dma_write(data)
             self.transfers.append((n, src, dst, data))
+            self._trim()
             self.bus._put(base + 0x24, 4, 0x20)          # END
             self.bus.gic.raise_irq(41 + n)
             return
@@ -995,6 +1009,7 @@ class Dmac:
         else:
             self.bus.bus_write_bytes(dst, data)
         self.transfers.append((n, src, dst, data))
+        self._trim()
         self.bus._put(base + 0x24, 4, 0x20)              # END
         self.bus.gic.raise_irq(41 + n)
         self.complete_pending()
@@ -1080,6 +1095,7 @@ class Dmac:
                 data = bytes(r.rx[:count]); del r.rx[:count]
             self.bus.bus_write_bytes(dst, data)
             self.transfers.append((n, src, dst, data))
+            self._trim()
             self.bus._put(base + 0x24, 4, 0x20)          # END
             self.bus.gic.raise_irq(41 + n)
 
