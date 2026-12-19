@@ -56,7 +56,8 @@ class Shared(ctypes.Structure):
                  "adaptive", "chain_on")] + \
                [(n, ctypes.c_uint32) for n in
                 ("ins_per_tick", "max_chunk", "pc_out", "poll_addr", "poll_size", "poll_n")] + \
-               [(n, ctypes.c_int32) for n in ("poll_valid", "short_n", "short_k", "pad")]
+               [(n, ctypes.c_int32) for n in ("poll_valid", "short_n", "short_k", "pad")] + \
+               [("irqs_total", ctypes.c_uint64)]          # interrupts taken, never reset (run7300's WFI sleep)
 
 
 REST = ctypes.CFUNCTYPE(None)

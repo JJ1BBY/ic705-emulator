@@ -125,6 +125,12 @@ class Ssif:
         enables the receive and transmit DMA."""
         return (self.bus.ticks * self.rate * 2 // P0_HZ) & 1
 
+    FRAME_BYTES = 8                      # bytes of one frame in memory (two 32-bit slots: left, right)
+
+    def frames_in(self, nbytes: int) -> int:
+        """The frames a DMA transfer of nbytes carries (at least one)."""
+        return max(nbytes, self.FRAME_BYTES) // self.FRAME_BYTES
+
     def frame_ticks(self, frames: int) -> int:
         return int(frames * P0_HZ / self.rate)
 

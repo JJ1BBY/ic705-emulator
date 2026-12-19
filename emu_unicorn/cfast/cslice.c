@@ -50,6 +50,7 @@ typedef struct {
     int32_t skip_polls, poll_repeat, adaptive, chain_on;
     uint32_t ins_per_tick, max_chunk, pc_out, poll_addr, poll_size, poll_n;
     int32_t poll_valid, short_n, short_k, pad;      /* short_n, short_k: T-3 */
+    uint64_t irqs_total;                             /* interrupts taken, never reset (irqs_taken: per run) */
 } cs_shared;
 
 typedef void (*rest_fn)(void);                                      // Bus._advance_rest (the models still in Python)
@@ -460,6 +461,7 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
             PADD(8, pk);
             p_reg_read(uc, UC_ARM_REG_CPSR, &cpsr);
             sh->irqs_taken++;
+            sh->irqs_total++;
             taken = 1;
         }
         p_reg_read(uc, UC_ARM_REG_PC, &pc);
