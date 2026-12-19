@@ -434,8 +434,22 @@ class UnicornMachine:
         `seen`: only what all of them have passed is cut and their marks moved back, and not at all
         when something else holds it (no `seen`: e.g. emu_unicorn/sublink.py counts its length).
         frames_in: the last PANEL_KEEP frames kept, the handshake's mark `frames_at` moved back.
+        The DSP link's peer on RSPI3 (bus.dspver) keeps every 4-byte frame in `log` (6.4 KB a second,
+        2026-12-19: the 2-hour run still stepped 5, 9, 16 MB): emptied past SERIAL_KEEP bytes, nothing
+        reads it while the machine runs.
         Kept whole with IC705_KEEP_EXC=1 (the analysis tools)."""
         bus = self.bus
+        dsp = getattr(bus, "dspver", None)
+        if dsp is not None:
+            cb = getattr(getattr(dsp, "bus", None), "_cbus", None)
+            if type(dsp).__name__ == "CDsp" and cb is not None:
+                import ctypes
+                n = ctypes.c_uint32()
+                cb.L.rza_dsp_buf(cb.c, 1, ctypes.byref(n))
+                if n.value > self.SERIAL_KEEP:
+                    cb.L.rza_dsp_buf_set(cb.c, 1, b"", 0)
+            elif isinstance(getattr(dsp, "log", None), list) and len(dsp.log) > self.SERIAL_KEEP // 4:
+                dsp.log.clear()
         for r in getattr(bus, "rspi", None) or ():
             if len(r.tx) > self.SERIAL_KEEP:
                 r.tx.clear()
