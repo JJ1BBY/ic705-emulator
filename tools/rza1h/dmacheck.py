@@ -25,6 +25,9 @@ class _ShadowSsif:
     def frame_ticks(self, frames):
         return self.real.frame_ticks(frames)
 
+    def frames_in(self, nbytes):
+        return self.real.frames_in(nbytes)
+
     def rx_bytes(self, ch, nbytes):
         self.ops.append(("rx", ch, nbytes))
         if self.real.sources.get(ch) is None:
