@@ -49,7 +49,7 @@ def surface_png(m, base: int, stride: int, width: int, height: int, path: Path) 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("flash", type=Path)
+    ap.add_argument("flash", type=Path, help="flash image, or the IC-7300 DAT itself")
     ap.add_argument("--eeprom", type=Path, help="EEPROM image (RIIC2 0x50); default: empty")
     ap.add_argument("--save-eeprom", type=Path, help="write the EEPROM at the end")
     ap.add_argument("--steps", type=int, default=2_400_000_000)
@@ -58,7 +58,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     t0 = time.time()
-    m = run7300.machine(a.flash.read_bytes())
+    m = run7300.machine(run7300.flash_from(a.flash))
     targets = m.bus.riic[2].targets
     if a.eeprom:
         targets.memory[EEPROM_DEV] = bytearray(a.eeprom.read_bytes())

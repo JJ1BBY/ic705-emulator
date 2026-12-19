@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the IC-7300 firmware.
 
-The flash image comes from tools/ic7300dat (`flash`). The machine is the IC-705's
+The flash image comes from tools/ic7300dat (`flash`); the tools here also take the DAT itself
+(flash_from: side A only, as `flash` writes it). The machine is the IC-705's
 UnicornMachine with the IC-7300 wiring of the models (tools/rza1h/board7300.py).
 Like the IC-705, it runs on the C version of the slice loop and register space when that can be built
 (Bus7300.c_parts / c_plan); IC705_C_BUS=0 (or machine(..., c=False)) runs the Python
 version, the reference.
 
     .venv/Scripts/python -m emu_unicorn.run7300 work/ic7300/7300_143.flash.bin --steps 300000000
+    .venv/Scripts/python -m emu_unicorn.run7300 firmware/7300_143.dat --steps 300000000
 """
 
 from __future__ import annotations
@@ -44,6 +46,22 @@ EXPECTED_VERSION_ADDRS = {0: 0x2002A4A8, 2: 0x2002A4B8, 4: 0x2002A4C0}
 # write hook makes Unicorn check every store the program makes, anywhere (the main screen ran about 1.5
 # times slower with it). The stores themselves are the same.
 CS0_SIZE = 0x00100000
+
+
+def is_dat(data: bytes) -> bool:
+    """An IC-7300 update file (its lengths and MD5s check out), not a flash image."""
+    from tools.ic7300dat import format as F
+    return len(data) != F.FLASH_SIZE and not F.check(data)
+
+
+def flash_from(path: Path) -> bytes:
+    """The 16 MiB flash image from `path`: a flash image as it is, or an IC-7300 DAT made into one
+    (tools/ic7300dat main_flash_image, side A)."""
+    data = Path(path).read_bytes()
+    if is_dat(data):
+        from tools.ic7300dat import format as F
+        return F.main_flash_image(F.parse(data))
+    return data
 
 
 def machine(flash: bytes, c: bool | None = None, cs0_log: bool | None = None) -> UnicornMachine:
@@ -334,7 +352,7 @@ def main(argv=None) -> int:
     ap.add_argument("--power", action="store_true",
                     help="press the power key when the program first sleeps in its off loop")
     a = ap.parse_args(argv)
-    m = machine(a.flash.read_bytes())
+    m = machine(flash_from(a.flash))
     if a.load:
         m.load_snapshot(a.load)
     if a.power:

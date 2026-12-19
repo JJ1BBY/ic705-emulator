@@ -3,7 +3,8 @@
 physical keys. This file is the part every radio shares; a radio's panel (its keys and knobs,
 where each goes in the machine, how the machine is made) is a Board: emu_unicorn/gui_ic705.py
 and emu_unicorn/gui_ic7300.py. Which radio the flash image is for is found from the image itself
-(tools/rza1h/radio_detect.py); --radio chooses by hand when it cannot be found.
+(tools/rza1h/radio_detect.py), and an IC-7300 update file (DAT) is read as it is (tools/ic7300dat);
+--radio chooses by hand when it cannot be found.
 
     .venv/Scripts/python -m emu_unicorn.gui work/705J140.flash.bin --spi4 work/705J140/part_a.img
         (--load work/snap.bin | --eeprom work/eeprom_after_init.bin)
@@ -848,9 +849,12 @@ def choose_radio(flash: Path, radio: str) -> str:
     if radio != "auto":
         return radio
     from tools.rza1h.radio_detect import radio_of
-    found = radio_of(flash.read_bytes())
+    from emu_unicorn.run7300 import is_dat
+    data = flash.read_bytes()
+    found = "ic7300" if is_dat(data) else radio_of(data)
     if found is None:
-        raise SystemExit(f"{flash}: not recognised as an IC-705 or IC-7300 main flash image; "
+        raise SystemExit(f"{flash}: not recognised as an IC-705 or IC-7300 main flash image, or an IC-7300 "
+                         "update file (IC-705 update files are not read: they are obfuscated); "
                          "give --radio ic705 or --radio ic7300 to choose by hand")
     return found
 

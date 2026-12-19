@@ -4,6 +4,7 @@ one goes in the emulated machine (emu_unicorn/run7300.py), and how the machine i
 
     .venv/Scripts/python -m emu_unicorn.gui work/ic7300/7300_143.flash.bin
         (--load work/ic7300/snap.bin | --eeprom work/ic7300/eeprom_after_init.bin)
+    .venv/Scripts/python -m emu_unicorn.gui firmware/7300_143.dat ...   (the DAT itself)
 
 Names are the ones the IC-7300 instruction manual gives the front panel (chapter 1, the names and
 functions of the parts). The panel is drawn with plain shapes; nothing is taken from the manual's
@@ -180,7 +181,7 @@ class Ic7300(G.Board):
         ap.add_argument("--sd", type=Path, help="SD card image (created as a 4 GiB FAT32 card if missing)")
 
     def emulator(self, a) -> "G.Emulator":
-        flash = a.flash.read_bytes()
+        flash = run7300.flash_from(a.flash)
         board = self
         emu_ref: list = []
 
