@@ -5,7 +5,7 @@ writer, then POWER held to switch off, the watchdog reset, and the boot from the
 Runs only with IC7300_EMU=1 and your own files (not in Git): the DAT (IC7300_DAT, default
 work/ic7300/7300_143.dat; program 1.43: the addresses below are that version's) and an EEPROM after
 the first start, work/ic7300/eeprom_after_init.bin (bootcheck7300 --save-eeprom).
-About 7 minutes.
+About a minute on the development PC.
 
     IC7300_EMU=1 .venv/Scripts/python -m unittest emu_unicorn.test_ic7300_sides
 """
