@@ -301,7 +301,7 @@ class TestCBus(unittest.TestCase):
                 sc.RXI, sc.TXI = B.SCIF_RXI, B.SCIF_TXI
             bus.sync = B.SyncRx(bus, 5)
             bus.sync.version_addrs = {0: 0x100, 2: 0x200}
-            bus.mem_read = lambda addr, n: (b"3.11" if addr == 0x100 else b"2.00")[:n]
+            bus.mem_read = lambda addr, n: (b"7.65" if addr == 0x100 else b"4.32")[:n]
         cb = rzabus.CBus([(base, size) for base, size, _ in M.PERIPHERAL_WINDOWS])
         cb.attach(b)
         cb._attach_syncrx(b.sync, B.SYNC_RX_DEFAULT)

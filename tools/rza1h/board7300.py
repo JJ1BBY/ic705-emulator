@@ -37,7 +37,7 @@ RIIC_CHANNELS = (1, 2)
 # P1_7 reads low while the key is held; pressing it raises the external interrupt pin IRQ7
 # (GIC 39; IRQRR 0xFCFEF804 bit 7). While the radio is "off", the program sleeps in software
 # standby (0x20029914) and the IRQ7 handler (0x20029774) turns it on when P1_6 is high and
-# P1_7 stays low longer than its limit (0x15F90 in its timer units, taken as 90 ms).
+# P1_7 stays low longer than its limit (taken as 90 ms).
 POWER_PORT, POWER_BIT = 1, 7
 POWER_IRQ = 39
 IRQRR = 0xFCFEF804
