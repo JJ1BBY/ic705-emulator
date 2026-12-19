@@ -23,7 +23,7 @@ typedef void (*rza_notify_fn)(void);                                      /* wri
 
 /* handler 0: call the Python hook; otherwise a C model (RZA_H_*) with `arg` */
 typedef struct { uint32_t addr, width, handler, arg; } rza_hook_row;      /* sorted by addr */
-enum { RZA_H_PY = 0, RZA_H_GIC = 1, RZA_H_OSTM = 2, RZA_H_MTU2 = 3, RZA_H_SCIF = 4, RZA_H_RSPI = 5, RZA_H_PORT = 6, RZA_H_DMAC = 7, RZA_H_ADC = 8, RZA_H_GPU = 9 };
+enum { RZA_H_PY = 0, RZA_H_GIC = 1, RZA_H_OSTM = 2, RZA_H_MTU2 = 3, RZA_H_SCIF = 4, RZA_H_RSPI = 5, RZA_H_PORT = 6, RZA_H_DMAC = 7, RZA_H_ADC = 8, RZA_H_GPU = 9, RZA_H_SYNC = 10 };
 /* C-2.2-15: kind 0..3 = a write of Pn / PSRn / PMn / PMSRn (mask, value as Ports passes them to out_writes),
  * kind 4 = Ports.level(n) (returned); 16..20 = the same, after C did it (IC705_C_PORT_CHECK) */
 typedef uint64_t (*rza_port_fn)(int kind, int n, uint32_t mask, uint32_t value);
@@ -126,11 +126,21 @@ RZA_EXPORT int rza_gate_pending(rza_bus *b, int lo, int hi);
 RZA_EXPORT uint32_t rza_gate_scan_range(rza_bus *b, int first, int last);
 RZA_EXPORT void rza_gic_trace_clear(rza_bus *b);
 
-/* C-2.2-4: the FIFO side of SCIF 0..4 and RSPI 0..4 (class Scif, class Rspi of machine.py).
+/* C-2.2-4: the FIFO side of SCIF 0..7 and RSPI 0..4 (class Scif, class Rspi of machine.py).
  * Their register hooks and update() run in C; the RSPI peer (and select_end) are Python callbacks.
- * Buffers: id 3 i + {0 tx, 1 rx, 2 rx_paced} for SCIF i, 15 + 2 j + {0 tx, 1 rx} for RSPI j.
- * scal: int64 [10][8], see rzabus.c. fifo_update runs scif0..4 then rspi0..4 (their order in
- * Bus.advance); rza_scif_update / rza_rspi_update run one channel. */
+ * Buffers: id 3 i + {0 tx, 1 rx, 2 rx_paced} for SCIF i (i < 8), 24 + 2 j + {0 tx, 1 rx} for RSPI j.
+ * scal: int64 [8 + 5][8], see rzabus.c. fifo_update runs the bus's SCIF channels then rspi0..4
+ * (their order in Bus.advance); rza_scif_update / rza_rspi_update run one channel.
+ * 3-2: rza_scif_config(n, rxi[n], txi[n]) says how many SCIF channels the bus has and their RXI / TXI
+ * (0: none); a new bus has the IC-705's 0..4. */
+RZA_EXPORT int rza_scif_config(rza_bus *b, int n, const uint32_t *rxi, const uint32_t *txi);
+/* 4-3: a SCIF channel in clock-synchronous receive mode whose peer answers every receive with the same 4 bytes
+ * (tools/rza1h/board7300.SyncRx._scr), on its SCSCR write hook (RZA_H_SYNC). int64 sy[16], see rzabus.c. A write
+ * that needs Python (sy[SY_PYNEED], or a version request among the new transmitted words) calls the Python hook;
+ * the others are done here, their words and receives kept as pending (rza_sync_cmds; Python takes them). */
+RZA_EXPORT int64_t *rza_sync_ptr(rza_bus *b);
+RZA_EXPORT const uint8_t *rza_sync_cmds(rza_bus *b, uint32_t *n);
+RZA_EXPORT void rza_sync_clear(rza_bus *b);
 typedef int (*rza_peer_fn)(int ch, int byte);
 typedef void (*rza_end_fn)(int ch);
 RZA_EXPORT void rza_fifo_set_callbacks(rza_bus *b, rza_peer_fn peer, rza_end_fn end);

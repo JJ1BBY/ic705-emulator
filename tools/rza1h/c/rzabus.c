@@ -27,6 +27,8 @@ typedef struct { uint32_t base, size; uint8_t *mem; } win_t;
 typedef struct { uint8_t *p; uint32_t n, cap; } cbuf;
 typedef struct { cbuf tx, rx, paced; } rza_scif_t;
 typedef struct { cbuf tx, rx; } rza_rspi_t;
+#define NSCIF 8                     /* 3-2: SCIF channels kept (the IC-705 uses 0..4, the IC-7300 0..7) */
+#define NRSPI 5
 
 struct rza_bus {
     int nwin;
@@ -57,9 +59,11 @@ struct rza_bus {
     int64_t mt_tcnt[3], mt_stamp[3], mt_due[3];
     int mt_due_valid, mt_pend_valid, mt_npend;
     uint32_t mt_pend[16];
-    rza_scif_t scif[5];
-    rza_rspi_t rspi[5];
-    int64_t scal[10][8];
+    rza_scif_t scif[NSCIF];
+    rza_rspi_t rspi[NRSPI];
+    int64_t scal[NSCIF + NRSPI][8];
+    int nscif;                                /* 3-2: channels the bus has (rza_scif_config) */
+    uint32_t scif_rxi[NSCIF], scif_txi[NSCIF];  /* their RXI / TXI (0: none), Scif.RXI / TXI */
     rza_peer_fn peer_cb;
     rza_end_fn end_cb;
     int fifo_on;
@@ -130,6 +134,8 @@ struct rza_bus {
     int dm_fast, dm_pend;                     /* C-2.15 stage 2: CHCTRL writes that start / stop a transfer in C */
     uint64_t dm_fastn;
     cbuf dm_tr;                               /* its transfers not yet in Dmac.transfers: n, src, dst, count, data */
+    int64_t sy[16];                           /* 4-3: the synchronous receive peer (sync_write) */
+    cbuf sy_cmds;                             /* its words taken since Python last looked (uint32 each) */
 };
 
 rza_bus *rza_create(int nwin, const uint32_t *base, const uint32_t *size)
@@ -138,6 +144,11 @@ rza_bus *rza_create(int nwin, const uint32_t *base, const uint32_t *size)
     rza_bus *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     b->nwin = nwin;
+    {   /* 3-2: the IC-705's SCIF 0..4 (Scif.RXI / TXI of machine.py) until rza_scif_config says otherwise */
+        static const uint32_t rxi[5] = {0, 0, 231, 235, 239}, txi[5] = {0, 0, 232, 236, 240};
+        b->nscif = 5;
+        for (int i = 0; i < 5; i++) { b->scif_rxi[i] = rxi[i]; b->scif_txi[i] = txi[i]; }
+    }
     for (int i = 0; i < nwin; i++) {
         b->win[i].base = base[i];
         b->win[i].size = size[i];
@@ -159,7 +170,7 @@ void rza_destroy(rza_bus *b)
     for (int i = 0; i < b->nwin; i++) free(b->win[i].mem);
     free(b->hr); free(b->hw); free(b->sr); free(b->sw);
     free(b->log); free(b->skey); free(b->scnt); free(b->gtrace);
-    free(b->d_b); free(b->d_log); free(b->pn_fr.p); free(b->dv_pend.p); free(b->dv_log.p); free(b->gp_regs.p); free(b->dm_tr.p);
+    free(b->d_b); free(b->d_log); free(b->pn_fr.p); free(b->dv_pend.p); free(b->dv_log.p); free(b->gp_regs.p); free(b->dm_tr.p); free(b->sy_cmds.p);
     for (int i = 0; i < 6; i++) free(b->t_ring[i]);
     free(b);
 }
@@ -720,7 +731,7 @@ void rza_mtu2_import(rza_bus *b, const int64_t *in)
 
 
 /* ---- SCIF / RSPI FIFOs (C-2.2-4) ---------------------------------------------------------
- * scal[dev][k], dev 0..4 = SCIF, 5..9 = RSPI. SCIF: 0 tx_ready_at, 1 tx_ready_at is set (an
+ * scal[dev][k], dev 0..NSCIF-1 = SCIF, NSCIF.. = RSPI (3-2: 8 SCIF; was 0..4 and 5..9). SCIF: 0 tx_ready_at, 1 tx_ready_at is set (an
  * instance attribute in Python), 2 rx_next_at, 3 rx_next_at is set, 4 rx_paced exists.
  * RSPI: 0 ready_at, 1 idle_poll_ticks, 2 idle_poll_ticks is set, 3 fill, 4 has peer, 5 has
  * select_end, 6 MIN_FRAME_TICKS. */
@@ -743,12 +754,19 @@ static void buf_push(cbuf *c, uint8_t v) { uint8_t *p = buf_room(c, 1); if (p) {
 static uint8_t buf_pop0(cbuf *c) { uint8_t v = c->p[0]; memmove(c->p, c->p + 1, --c->n); return v; }
 static cbuf *buf_of(rza_bus *b, int id)
 {
-    if (id < 15) { rza_scif_t *s = &b->scif[id / 3]; return id % 3 == 0 ? &s->tx : id % 3 == 1 ? &s->rx : &s->paced; }
-    int j = (id - 15) / 2;
-    return (id - 15) % 2 == 0 ? &b->rspi[j].tx : &b->rspi[j].rx;
+    if (id < 3 * NSCIF) { rza_scif_t *s = &b->scif[id / 3]; return id % 3 == 0 ? &s->tx : id % 3 == 1 ? &s->rx : &s->paced; }
+    int j = (id - 3 * NSCIF) / 2;
+    return (id - 3 * NSCIF) % 2 == 0 ? &b->rspi[j].tx : &b->rspi[j].rx;
 }
 void rza_fifo_set_callbacks(rza_bus *b, rza_peer_fn peer, rza_end_fn end) { b->peer_cb = peer; b->end_cb = end; }
 void rza_fifo_enable(rza_bus *b, int on) { b->fifo_on = on; }
+int rza_scif_config(rza_bus *b, int n, const uint32_t *rxi, const uint32_t *txi)
+{
+    if (n < 0 || n > NSCIF) return -1;
+    b->nscif = n;
+    for (int i = 0; i < NSCIF; i++) { b->scif_rxi[i] = i < n ? rxi[i] : 0; b->scif_txi[i] = i < n ? txi[i] : 0; }
+    return 0;
+}
 int64_t *rza_scal_ptr(rza_bus *b) { return &b->scal[0][0]; }
 uint32_t rza_buf_len(rza_bus *b, int id) { return buf_of(b, id)->n; }
 const uint8_t *rza_buf_ptr(rza_bus *b, int id) { return buf_of(b, id)->p; }
@@ -771,11 +789,10 @@ void rza_buf_del(rza_bus *b, int id, uint32_t start, uint32_t end)
 void rza_buf_clear(rza_bus *b, int id) { buf_of(b, id)->n = 0; }
 static void fifo_free(rza_bus *b)
 {
-    for (int i = 0; i < 5; i++) { free(b->scif[i].tx.p); free(b->scif[i].rx.p); free(b->scif[i].paced.p);
-                                  free(b->rspi[i].tx.p); free(b->rspi[i].rx.p); }
+    for (int i = 0; i < NSCIF; i++) { free(b->scif[i].tx.p); free(b->scif[i].rx.p); free(b->scif[i].paced.p); }
+    for (int j = 0; j < NRSPI; j++) { free(b->rspi[j].tx.p); free(b->rspi[j].rx.p); }
 }
 
-static const uint32_t SCIF_RXI[5] = {0, 0, 231, 235, 239}, SCIF_TXI[5] = {0, 0, 232, 236, 240};
 void rza_scif_update(rza_bus *b, int i)
 {
     rza_scif_t *s = &b->scif[i];
@@ -787,14 +804,14 @@ void rza_scif_update(rza_bus *b, int i)
         sc[2] = t + 2800; sc[3] = 1;
     }
     uint64_t scr = rza_get(b, SCIF_BASE(i) + 0x08, 2);
-    uint32_t irq = SCIF_RXI[i];
+    uint32_t irq = b->scif_rxi[i];
     if (irq && s->rx.n && (scr & 0x40) && !rza_gic_is_active(b, irq)) rza_gic_raise(b, irq);
-    irq = SCIF_TXI[i];
+    irq = b->scif_txi[i];
     if (irq && (scr & 0x80) && t >= sc[0] && !rza_gic_is_active(b, irq)) rza_gic_raise(b, irq);
 }
 static int rspi_full(rza_bus *b, int j)
 {
-    return now(b) >= b->scal[5 + j][0] &&
+    return now(b) >= b->scal[NSCIF + j][0] &&
            (int)b->rspi[j].rx.n >= RSPI_TRIG[rza_get(b, RSPI_BASE(j) + 0x20, 1) & 7];
 }
 void rza_rspi_update(rza_bus *b, int j)
@@ -806,8 +823,8 @@ void rza_rspi_update(rza_bus *b, int j)
 }
 void rza_fifo_update(rza_bus *b)
 {
-    for (int i = 0; i < 5; i++) rza_scif_update(b, i);
-    for (int j = 0; j < 5; j++) rza_rspi_update(b, j);
+    for (int i = 0; i < b->nscif; i++) rza_scif_update(b, i);
+    for (int j = 0; j < NRSPI; j++) rza_rspi_update(b, j);
 }
 
 static uint64_t scif_read(rza_bus *b, uint32_t i, uint32_t op)
@@ -822,7 +839,7 @@ static uint64_t scif_read(rza_bus *b, uint32_t i, uint32_t op)
 static void scif_write(rza_bus *b, uint32_t i, uint64_t v)                                /* SCFTDR */
 {
     buf_push(&b->scif[i].tx, (uint8_t)v);
-    if (i >= 2) { b->scal[i][0] = now(b) + 800; b->scal[i][1] = 1; }
+    if (b->scif_txi[i]) { b->scal[i][0] = now(b) + 800; b->scal[i][1] = 1; }     /* `n in TXI` */
 }
 static uint64_t rspi_read(rza_bus *b, uint32_t j, uint32_t op)
 {
@@ -832,7 +849,7 @@ static uint64_t rspi_read(rza_bus *b, uint32_t j, uint32_t op)
 static void rspi_write(rza_bus *b, uint32_t j, uint32_t op, uint64_t v)
 {
     if (op == 0) {                                                                      /* SPCR */
-        if (!(v & 0x40) && b->scal[5 + j][5] && b->end_cb) RZA_CBV(5, PYC(b)->end_cb((int)j));
+        if (!(v & 0x40) && b->scal[NSCIF + j][5] && b->end_cb) RZA_CBV(5, PYC(b)->end_cb((int)j));
     } else if (v & 0x40) b->rspi[j].rx.n = 0;                                           /* SPBFCR: RXRST */
 }
 static int dsp_byte(rza_bus *b, uint8_t x);
@@ -840,7 +857,7 @@ static int rspi_spdr(uint32_t addr)
 {
     if (addr < 0xE800C804u) return -1;
     uint32_t d = addr - 0xE800C804u;
-    return (d % 0x800u == 0 && d / 0x800u < 5) ? (int)(d / 0x800u) : -1;
+    return (d % 0x800u == 0 && d / 0x800u < NRSPI) ? (int)(d / 0x800u) : -1;
 }
 static uint64_t spdr_read(rza_bus *b, int j, uint32_t size)
 {
@@ -850,7 +867,7 @@ static uint64_t spdr_read(rza_bus *b, int j, uint32_t size)
 }
 static void spdr_write(rza_bus *b, int j, uint64_t v, uint32_t size)
 {
-    int64_t *sc = b->scal[5 + j];
+    int64_t *sc = b->scal[NSCIF + j];
     int64_t t = now(b);
     int64_t per = 8 * (int64_t)size * (int64_t)((rza_get(b, RSPI_BASE(j) + 0x0A, 1) + 1) << ((rza_get(b, RSPI_BASE(j) + 0x10, 2) >> 2) & 3));
     if (per < sc[6]) per = sc[6];                      /* sc[6]: MIN_FRAME_TICKS (Rspi class) */
@@ -1471,6 +1488,54 @@ const uint8_t *rza_gp_regs(rza_bus *b, uint32_t *n) { *n = b->gp_regs.n; return 
 void rza_gp_regs_clear(rza_bus *b) { b->gp_regs.n = 0; b->gp[GP_PEND] = 0; }
 int rza_gp_fifo(rza_bus *b, uint32_t v) { return gp_step(b, v); }
 
+/* ---- 4-3: board7300.SyncRx in C. sy[]: ON, CH (SCIF channel), PREV (the last SCSCR value), SEEN (bytes of tx
+ * decoded), PYNEED (Python has answers queued or a source), NLOG (receives since Python looked), DEF (the default
+ * answer, 4 bytes little-endian), PYCALLS (writes given to Python), CCALLS (writes done here). On an RE edge in
+ * synchronous mode (SCSMR bit 7, SCSCR bit 4 0 -> 1): the new 32-bit words the program sent (bit-reversed) are
+ * kept, and the 4 default bytes enter the receive FIFO, as SyncRx._scr does when no answer waits; a word
+ * 0xE000000n (a version request, which Python answers) sends the whole write to Python instead. */
+enum { SY_ON, SY_CH, SY_PREV, SY_SEEN, SY_PYNEED, SY_NLOG, SY_DEF, SY_PYCALLS, SY_CCALLS };
+static uint32_t rbit32(uint32_t v)
+{
+    uint32_t r = 0;
+    for (int i = 0; i < 32; i++) { r = (r << 1) | (v & 1); v >>= 1; }
+    return r;
+}
+static int sync_write(rza_bus *b, uint64_t v)
+{
+    int64_t *s = b->sy;
+    if (!s[SY_ON] || s[SY_PYNEED]) return 0;
+    int ch = (int)s[SY_CH];
+    if ((rza_get(b, SCIF_BASE(ch), 2) & 0x80) && (v & 0x10) && !(s[SY_PREV] & 0x10)) {
+        cbuf *tx = &b->scif[ch].tx;
+        uint32_t k;
+        for (k = (uint32_t)s[SY_SEEN]; k + 4 <= tx->n; k += 4) {
+            uint32_t w = rbit32((uint32_t)tx->p[k] | (uint32_t)tx->p[k + 1] << 8 | (uint32_t)tx->p[k + 2] << 16
+                                | (uint32_t)tx->p[k + 3] << 24);
+            if (w - 0xE0000000u < 16u) return 0;
+        }
+        for (k = (uint32_t)s[SY_SEEN]; k + 4 <= tx->n; k += 4) {
+            uint32_t w = rbit32((uint32_t)tx->p[k] | (uint32_t)tx->p[k + 1] << 8 | (uint32_t)tx->p[k + 2] << 16
+                                | (uint32_t)tx->p[k + 3] << 24);
+            uint8_t *d = buf_room(&b->sy_cmds, 4);
+            if (!d) return 0;
+            memcpy(d, &w, 4); b->sy_cmds.n += 4;
+        }
+        s[SY_SEEN] = k;
+        uint8_t *d = buf_room(&b->scif[ch].rx, 4);
+        if (!d) return 0;
+        for (int i = 0; i < 4; i++) d[i] = (uint8_t)(s[SY_DEF] >> (8 * i));
+        b->scif[ch].rx.n += 4;
+        s[SY_NLOG]++;
+    }
+    s[SY_PREV] = (int64_t)v;
+    s[SY_CCALLS]++;
+    return 1;
+}
+int64_t *rza_sync_ptr(rza_bus *b) { return b->sy; }
+const uint8_t *rza_sync_cmds(rza_bus *b, uint32_t *n) { *n = b->sy_cmds.n; return b->sy_cmds.p; }
+void rza_sync_clear(rza_bus *b) { b->sy_cmds.n = 0; b->sy[SY_NLOG] = 0; }
+
 static inline uint64_t hook_read(rza_bus *b, const rza_hook_row *r)
 {
     switch (r->handler) {
@@ -1496,6 +1561,7 @@ static inline void hook_write(rza_bus *b, const rza_hook_row *r, uint64_t v)
     case RZA_H_DMAC: dmac_write(b, r, v); return;
     case RZA_H_ADC: adc_write(b, r, v); return;
     case RZA_H_GPU: gpu_write(b, r, v); return;
+    case RZA_H_SYNC: if (sync_write(b, v)) return; b->sy[SY_PYCALLS]++; break;
     }
     RZA_CBV(1, PYC(b)->wr(r->addr, v));
 }

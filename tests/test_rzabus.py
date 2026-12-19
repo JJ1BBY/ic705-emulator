@@ -263,6 +263,82 @@ class TestCBus(unittest.TestCase):
         widths, FIFOs filled from outside (rx +=, the paced FIFO), the RSPI peer and select_end,
         advance (update of all ten), the interrupts, the FIFO contents and times."""
         a, b, cb = pair()
+        self._fifos_random(a, b, cb, 5, [231, 232, 235, 236, 239, 240], seed=5)
+
+    def test_fifos_random_sequences_8_scif(self):
+        """3-2: the IC-7300's shape: SCIF 0..7, each with its own RXI / TXI (223 + 4 n, 224 + 4 n, instance
+        tables as tools/rza1h/board7300.Bus7300 sets them) and SCIF5's clock-synchronous receive peer
+        (board7300.SyncRx, a Python hook on SCSCR that fills rx), in C against Python."""
+        from tools.rza1h import board7300 as B
+        a, b = M.Bus(), M.Bus()
+        for bus in (a, b):
+            for n in range(5, 8):
+                bus.scif.append(M.Scif(bus, n))
+            for sc in bus.scif:
+                sc.RXI, sc.TXI = B.SCIF_RXI, B.SCIF_TXI
+            bus.sync = B.SyncRx(bus, 5)
+            bus.sync.source = (lambda k=iter(range(1, 1 << 20)): k.__next__().to_bytes(4, "little"))
+        cb = rzabus.CBus([(base, size) for base, size, _ in M.PERIPHERAL_WINDOWS])
+        cb.attach(b)
+        irqs = sorted(set(B.SCIF_RXI.values()) | set(B.SCIF_TXI.values()))
+        self._fifos_random(a, b, cb, 8, irqs, seed=73)
+        self.assertEqual(a.sync.log, b.sync.log)
+        self.assertGreater(len(a.sync.log), 20)
+        self.assertEqual(a.sync.commands, b.sync.commands)
+
+    def test_fifos_random_sequences_8_scif_c_sync(self):
+        """4-3: the same with SCIF5's synchronous receive peer in C (CBus._attach_syncrx: rzabus.c sync_write does
+        the usual receive, Python answers version requests and a source): the peer's source switched on and off,
+        version requests among the words the program sends (answered from mem_read), against Python; and the
+        peer pickles as the Python one."""
+        import pickle
+        from tools.rza1h import board7300 as B
+        a, b = M.Bus(), M.Bus()
+        for bus in (a, b):
+            for n in range(5, 8):
+                bus.scif.append(M.Scif(bus, n))
+            for sc in bus.scif:
+                sc.RXI, sc.TXI = B.SCIF_RXI, B.SCIF_TXI
+            bus.sync = B.SyncRx(bus, 5)
+            bus.sync.version_addrs = {0: 0x100, 2: 0x200}
+            bus.mem_read = lambda addr, n: (b"7.65" if addr == 0x100 else b"4.32")[:n]
+        cb = rzabus.CBus([(base, size) for base, size, _ in M.PERIPHERAL_WINDOWS])
+        cb.attach(b)
+        cb._attach_syncrx(b.sync, B.SYNC_RX_DEFAULT)
+        self.assertEqual(type(b.sync).__name__, "CSyncRx")
+
+        def extra(rng):
+            k = rng.randrange(8)
+            if k < 7:                                    # the source on or off (mostly off: the C path)
+                on = rng.random() < 0.3
+                for bus in (a, b):
+                    bus.sync.source = (lambda c=[0]: (c.__setitem__(0, c[0] + 1), c[0].to_bytes(4, "little"))[1]) \
+                        if on else None
+            else:                                        # a version request word (part 0, 1 or 2) sent on SCIF5
+                w = B.sync_word(B.VERSION_REQUEST + rng.randrange(3))
+                for bus in (a, b):
+                    for x in w:
+                        bus.write(0, bus.scif[5].base + 0x0C, 1, x)
+        irqs = sorted(set(B.SCIF_RXI.values()) | set(B.SCIF_TXI.values()))
+        self._fifos_random(a, b, cb, 8, irqs, seed=91, extra=extra)
+        b.sync._drain()                                  # what C did, into the object (reading log does it too)
+        a_sy = {k: v for k, v in a.sync.__dict__.items() if k not in ("source", "bus", "scif")}
+        b_sy = {k: v for k, v in b.sync.__dict__.items() if k not in ("source", "bus", "scif", "_cb")}
+        self.assertEqual(a.sync.log, b.sync.log)
+        self.assertEqual(a.sync.commands, b.sync.commands)
+        self.assertEqual(a_sy, b_sy)
+        self.assertGreater(len(a.sync.log), 20)
+        self.assertTrue(a.sync.versions)
+        a_n, c_n = cb.sy_arr[rzabus.SY_PYCALLS], cb.sy_arr[rzabus.SY_CCALLS]
+        self.assertGreater(c_n, 20)                      # both ways were used
+        self.assertGreater(a_n, 5)
+        for bus in (a, b):
+            bus.sync.source = None
+        self.assertEqual(pickle.dumps(a.sync.__reduce_ex__(4)[2] | {"bus": None, "scif": None}),
+                         pickle.dumps(b.sync.__reduce_ex__(4)[2] | {"bus": None, "scif": None}))
+        self.assertIs(b.sync.__reduce_ex__(4)[1][0], B.SyncRx)
+
+    def _fifos_random(self, a, b, cb, nscif, scif_irqs, seed, extra=None):
         cb.refresh_hooks()
         D, C = 0xE8201000, 0xE8202000
         ends = {"a": [], "b": []}
@@ -270,21 +346,30 @@ class TestCBus(unittest.TestCase):
             bus.write(0, D, 4, 1)
             bus.write(0, C, 4, 1)
             bus.write(0, C + 4, 4, 0xFF)
-            for i in [231, 232, 235, 236, 239, 240] + list(range(271, 286)):
+            for i in list(scif_irqs) + list(range(271, 286)):
                 bus.write(0, D + 0x100 + 4 * (i >> 5), 4, 1 << (i & 31))
                 bus.write(0, D + 0x400 + i, 1, 0x20)
             for j in range(5):
                 bus.rspi[j].peer = (lambda ch, x: (x * 7 + ch + 3) & 0xFF) if j != 2 else None
                 bus.rspi[j].select_end = (lambda ch, t=tag: ends[t].append(ch))
             bus.rspi[0].idle_poll_ticks = 16_000
-        rng = random.Random(5)
+        rng = random.Random(seed)
         for step in range(6000):
+            if extra is not None and rng.random() < 0.03:
+                extra(rng)
             op = rng.randrange(16)
             i = rng.randrange(5)
             sb, rb = 0xE8007000 + 0x800 * i, 0xE800C800 + 0x800 * i
+            if nscif > 5 and op in (0, 1, 2, 3, 4, 11):     # the SCIF ops: any of the bus's channels
+                i = rng.randrange(nscif)
+                sb = 0xE8007000 + 0x800 * i
             ops = None
             if op == 0:
                 ops = [(sb + 0x08, 2, rng.choice((0, 0x40, 0x80, 0xC0, 0xF0, 0x10)))]
+                if nscif > 5 and rng.random() < 0.3:          # SCSMR: clock-synchronous mode or not
+                    ops.insert(0, (sb + 0x00, 2, rng.choice((0x00, 0x80))))
+                if nscif > 5 and i == 5 and rng.random() < 0.5:   # a synchronous receive (SyncRx)
+                    ops = [(sb + 0x00, 2, 0x80), (sb + 0x08, 2, 0x00), (sb + 0x08, 2, rng.choice((0x10, 0x50)))]
             elif op == 1:
                 ops = [(sb + 0x0C, 1, rng.getrandbits(8))]
             elif op == 2:
@@ -345,20 +430,22 @@ class TestCBus(unittest.TestCase):
         self.assertEqual(a.gic.trace, b.gic.trace)
         self.assertGreater(len(a.gic.trace), 50)
         self.assertEqual(ends["a"], ends["b"])
-        for i in range(5):
+        for i in range(nscif):
             for name in ("tx", "rx"):
                 self.assertEqual(bytes(getattr(a.scif[i], name)), bytes(getattr(b.scif[i], name)))
-                self.assertEqual(bytes(getattr(a.rspi[i], name)), bytes(getattr(b.rspi[i], name)))
-            self.assertEqual(a.rspi[i].ready_at, b.rspi[i].ready_at)
             sa = {k: (bytes(v) if isinstance(v, bytearray) else v) for k, v in a.scif[i].__reduce__()[2].items() if k != "bus"}
             sb = {k: (bytes(v) if isinstance(v, bytearray) else v) for k, v in b.scif[i].__reduce__()[2].items() if k != "bus"}
             self.assertEqual(sa, sb)
+            self.assertEqual(list(a.scif[i].__reduce__()[2]), list(b.scif[i].__reduce__()[2]))
+        for i in range(5):
+            for name in ("tx", "rx"):
+                self.assertEqual(bytes(getattr(a.rspi[i], name)), bytes(getattr(b.rspi[i], name)))
+            self.assertEqual(a.rspi[i].ready_at, b.rspi[i].ready_at)
             ra = {k: v for k, v in a.rspi[i].__reduce__()[2].items() if k not in ("bus", "peer", "select_end")}
             rb = {k: v for k, v in b.rspi[i].__reduce__()[2].items() if k not in ("bus", "peer", "select_end")}
             self.assertEqual({k: bytes(v) if isinstance(v, bytearray) else v for k, v in ra.items()},
                              {k: bytes(v) if isinstance(v, bytearray) else v for k, v in rb.items()})
             self.assertEqual(list(a.rspi[i].__reduce__()[2]), list(b.rspi[i].__reduce__()[2]))
-            self.assertEqual(list(a.scif[i].__reduce__()[2]), list(b.scif[i].__reduce__()[2]))
         self.assertEqual({k: v for k, v in a.regs.items() if v}, cb.export_regs())
 
     def test_panel_random_sequences(self):

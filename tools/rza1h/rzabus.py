@@ -200,6 +200,13 @@ def load(path: Path | None = None) -> ctypes.CDLL:
     L.rza_gate_split2.argtypes = [vp]
     L.rza_gate_split2.restype = i32
     L.rza_fifo_enable.argtypes = [vp, ctypes.c_int]
+    L.rza_scif_config.argtypes = [vp, ctypes.c_int, ctypes.POINTER(u32), ctypes.POINTER(u32)]
+    L.rza_sync_ptr.argtypes = [vp]                                          # 4-3
+    L.rza_sync_ptr.restype = ctypes.c_void_p
+    L.rza_sync_cmds.argtypes = [vp, ctypes.POINTER(u32)]
+    L.rza_sync_cmds.restype = ctypes.c_void_p
+    L.rza_sync_clear.argtypes = [vp]
+    L.rza_scif_config.restype = ctypes.c_int
     L.rza_scal_ptr.argtypes = [vp]
     L.rza_scal_ptr.restype = ctypes.c_void_p
     L.rza_buf_len.argtypes = [vp, ctypes.c_int]
@@ -260,15 +267,24 @@ GIC_DIST, GIC_CPU, GIC_WORDS = 0xE8201000, 0xE8202000, 19
 EV = ("raise", "ack", "eoi")
 
 
-def fifo_rows() -> dict[tuple[str, int], tuple[int, int, int]]:
-    """(kind, register) -> (width, handler, arg) of the hooks of machine.Scif and machine.Rspi."""
+# 3-2: the C side keeps 8 SCIF channels (the IC-705 has 0..4, the IC-7300 0..7) and 5 RSPI channels.
+# Buffer ids: SCIF i -> 3 i (tx), 3 i + 1 (rx), 3 i + 2 (rx_paced); RSPI j -> RSPI_BUF + 2 j (tx), + 1 (rx).
+# scal rows: SCIF i -> i, RSPI j -> NSCIF + j.
+NSCIF, NRSPI = 8, 5
+RSPI_BUF = 3 * NSCIF
+
+
+def fifo_rows(nscif: int = 5) -> dict[tuple[str, int], tuple[int, int, int]]:
+    """(kind, register) -> (width, handler, arg) of the hooks of machine.Scif (channels 0..nscif-1)
+    and machine.Rspi."""
     rows = {}
-    for i in range(5):
+    for i in range(nscif):
         b = 0xE8007000 + 0x800 * i
         rows[("W", b + 0x0C)] = (1, 4, i << 8 | 0)         # SCFTDR
         rows[("R", b + 0x10)] = (2, 4, i << 8 | 1)         # SCFSR
         rows[("R", b + 0x14)] = (1, 4, i << 8 | 2)         # SCFRDR
         rows[("R", b + 0x1C)] = (2, 4, i << 8 | 3)         # SCFDR
+    for i in range(NRSPI):
         r = 0xE800C800 + 0x800 * i
         rows[("W", r + 0x00)] = (1, 5, i << 8 | 0)         # SPCR
         rows[("R", r + 0x03)] = (1, 5, i << 8 | 0)         # SPSR
@@ -305,6 +321,23 @@ def timer_rows() -> dict[tuple[str, int], tuple[int, int, int]]:
         rows[("R", tcnt)] = (2, 3, k << 8)
     rows[("W", 0xFCFF0280)] = (1, 3, 0)                       # TSTR
     return rows
+
+
+_TICKS_CLASSES: dict = {}
+
+
+def ticks_class(cls):
+    """CTicksBus for the IC-705's machine.Bus; for another radio's bus class (a subclass of Bus, such as
+    board7300.Bus7300) a class with CTicksBus's methods first and that class's own after them (3-3): its
+    pickle, models and keys stay its own, time and the gated updates come from C."""
+    from .machine import Bus
+    ct = classes()[0]
+    if cls is Bus or issubclass(cls, ct):
+        return ct if cls is Bus else cls
+    k = _TICKS_CLASSES.get(cls)
+    if k is None:
+        k = _TICKS_CLASSES[cls] = type("C" + cls.__name__, (ct, cls), {"__module__": __name__})
+    return k
 
 
 def _make_classes():
@@ -658,14 +691,14 @@ def _make_classes():
 
     class CRspi(Rspi):
         """The FIFOs and timing of an RSPI channel are in C; the peer is called from C."""
-        tx = _fifo(lambda s: 15 + 2 * s.n)
-        rx = _fifo(lambda s: 16 + 2 * s.n)
+        tx = _fifo(lambda s: RSPI_BUF + 2 * s.n)
+        rx = _fifo(lambda s: RSPI_BUF + 1 + 2 * s.n)
         ready_at = _scalar(0)
         fill = _scalar(3)
 
         @property
         def _dev(self) -> int:
-            return 5 + self.n
+            return NSCIF + self.n
 
         @property
         def idle_poll_ticks(self) -> int:
@@ -1176,7 +1209,106 @@ def _make_dma_classes():
     return CDmac, CSsif
 
 
+_C_SSIF_SUB: dict = {}
+
+
+def _c_ssif_for(csif, py):
+    """CSsif with the receive bytes of an Ssif subclass (the IC-7300's Ssif7300, 16-byte frames)."""
+    k = (csif, py)
+    if k not in _C_SSIF_SUB:
+        _C_SSIF_SUB[k] = type("C" + py.__name__, (csif, py), {"__module__": __name__})
+    return _C_SSIF_SUB[k]
+
+
 _DMA_CLASSES = None
+
+
+_SYNC_CLASSES: dict = {}
+SY_ON, SY_CH, SY_PREV, SY_SEEN, SY_PYNEED, SY_NLOG, SY_DEF, SY_PYCALLS, SY_CCALLS = range(9)
+
+
+def sync_class(cls):
+    """4-3: the C version of a synchronous receive peer class (board7300.SyncRx): its usual receives are done in C
+    (rzabus.c sync_write); prev, seen, log and commands stay in the object's __dict__ and take what C did when they
+    are read (and before Python handles a write); queue and source tell C when Python must answer. Pickles as cls."""
+    k = _SYNC_CLASSES.get(cls)
+    if k is not None:
+        return k
+    import copyreg
+
+    def field(name, mirror=None):
+        def get(self):
+            self._drain()
+            return self.__dict__[name]
+
+        def set_(self, v):
+            self.__dict__[name] = v
+            cb = self.__dict__.get("_cb")
+            if mirror is not None and cb is not None:
+                cb.sy_arr[mirror] = v
+        return property(get, set_)
+
+    def flag(name):
+        def get(self):
+            return self.__dict__[name]
+
+        def set_(self, v):
+            self.__dict__[name] = v
+            self._need()
+        return property(get, set_)
+
+    class CSync(cls):
+        prev = field("prev", SY_PREV)
+        seen = field("seen", SY_SEEN)
+        log = field("log")
+        commands = field("commands")
+        queue = flag("queue")
+        source = flag("source")
+
+        def _drain(self) -> None:
+            cb = self.__dict__.get("_cb")
+            if cb is None:
+                return
+            a, d = cb.sy_arr, self.__dict__
+            d["prev"], d["seen"] = int(a[SY_PREV]), int(a[SY_SEEN])
+            n = ctypes.c_uint32()
+            p = cb.L.rza_sync_cmds(cb.c, ctypes.byref(n))
+            if n.value:
+                d["commands"].extend(struct.unpack(f"<{n.value // 4}I", ctypes.string_at(p, n.value)))
+            if a[SY_NLOG]:
+                # the very object Python's _scr keeps (bytes(SYNC_RX_DEFAULT) is that object): the same pickle
+                d["log"].extend([cb.sy_default] * int(a[SY_NLOG]))
+            if n.value or a[SY_NLOG]:
+                cb.L.rza_sync_clear(cb.c)
+
+        def _need(self) -> None:
+            cb = self.__dict__.get("_cb")
+            if cb is not None:
+                cb.sy_arr[SY_PYNEED] = int(bool(self.__dict__.get("queue")) or self.__dict__.get("source") is not None)
+
+        def _scr(self, v: int) -> None:
+            self._drain()
+            cls._scr(self, v)
+            self._need()
+
+        def __reduce_ex__(self, protocol):
+            # the same pickle as the Python object's (copyreg.__newobj__ of cls, its __dict__ in its order): the
+            # pickler checks obj.__class__ against cls, so __class__ reads as cls (type() still gives this class)
+            self._drain()
+            d = {k: v for k, v in self.__dict__.items() if k != "_cb"}
+            return (copyreg.__newobj__, (cls,), d)
+
+        @property
+        def __class__(self):
+            return cls
+
+        @__class__.setter
+        def __class__(self, v):
+            object.__dict__["__class__"].__set__(self, v)
+
+    CSync.__name__ = "C" + cls.__name__
+    _SYNC_CLASSES[cls] = CSync
+    return CSync
 
 
 def dma_classes():
@@ -1815,12 +1947,16 @@ class CBus:
         self._attach_gic(bus)
         if not isinstance(type(bus).__dict__.get("seen"), property):
             self.lazy_logs = False                     # the C GIC is off: bus is a plain Bus, sync every run
-        self._attach_ports(bus)
-        self._attach_panel(bus)
-        self._attach_dsp(bus)
-        self._attach_hs(bus)
-        self._attach_dma(bus)
-        self._attach_gpu(bus)
+        parts = getattr(bus, "c_parts", None)
+        if parts is None:                              # the IC-705's machine.Bus
+            self._attach_ports(bus)
+            self._attach_panel(bus)
+            self._attach_dsp(bus)
+            self._attach_hs(bus)
+            self._attach_dma(bus)
+            self._attach_gpu(bus)
+        else:                                          # another radio's wiring names its own (3-1)
+            parts(self)
         self._build_plan(bus)
 
 
@@ -2291,14 +2427,20 @@ class CBus:
                 dmac.__class__ = Dmac
             if isinstance(ssif, CSsif):
                 ssif.__dict__["sources"] = dict(ssif.__dict__["sources"])
-                ssif.__class__ = Ssif
+                ssif.__class__ = getattr(old, "_ssif_py", None) or Ssif
         if dmac is None or ssif is None or os.environ.get("IC705_C_DMA", "1") == "0":
             return
         L.rza_tx_clear(c)
         src = _NDict(ssif.__dict__.get("sources", {}))
         src._on_change = self._dma_config
         ssif.__dict__["sources"] = src
-        ssif.__class__ = CSsif
+        # the Python class (the IC-7300's Ssif7300: 16-byte frames, tools/rza1h/board7300.py) and its frame
+        # size: C counts a transfer's time in 8-byte frames, so its rate is scaled by FRAME_BYTES / 8
+        # (2026-12-19: without it the IC-7300's audio ran at half speed in the C version)
+        self._ssif_py = type(ssif)
+        self._ssif_fb = int(getattr(type(ssif), "FRAME_BYTES", 8))
+        # a subclass of the Python one (Ssif7300) keeps its rx_bytes (16-byte frames) for C's receive callback
+        ssif.__class__ = CSsif if self._ssif_py is Ssif else _c_ssif_for(CSsif, self._ssif_py)
         dmac.__class__ = CDmac
         self._dma_keep = DMA_FN(self._dma_cb)
         L.rza_dma_set_callbacks(c, self._dma_keep)
@@ -2392,7 +2534,8 @@ class CBus:
         for ch, f in d["sources"].items():
             if isinstance(ch, int) and 0 <= ch < 6 and f:
                 mask |= 1 << ch
-        self.L.rza_dma_config(self.c, mask, float(d["rate"]), max(0, int(d["sink_limit"])), int(self.dma_check))
+        rate = float(d["rate"]) * getattr(self, "_ssif_fb", 8) / 8
+        self.L.rza_dma_config(self.c, mask, rate, max(0, int(d["sink_limit"])), int(self.dma_check))
 
     def _dma_push(self) -> None:
         """`streams` (Python) -> C, in its order."""
@@ -2625,6 +2768,46 @@ class CBus:
                 if L.rza_gate_extend(self.c, g, xlo, xhi):
                     raise RuntimeError("too many gate ranges")
             plan.append((fn, g, d, g + 1))
+        own = getattr(bus, "c_plan", None)
+        if own is not None:
+            # the quiet times of the chip's own models, for another radio's plan (3-3)
+            from types import SimpleNamespace
+            self.quiet = SimpleNamespace(INF=INF, riic=quiet_riic, dmac=quiet_dmac, dmac_update=quiet_dmac_update,
+                                         vdc5=quiet_vdc5, gpu=quiet_gpu, sdhi=quiet_sdhi)
+            # another radio's wiring (3-1): its update() calls in its _advance_rest order, through the same
+            # gated / ungated entries; it returns the mask of gates whose update and quiet time are in C
+            self.pre = 0
+            if not getattr(self, "_dma_on", False):
+                self.dma_check = False         # (with the streams in C, _attach_dma has set it from the environment)
+            cmask = own(self, gated, ungated)
+        else:
+            cmask = self._ic705_plan(bus, gated, ungated, quiet_riic, quiet_dmac, quiet_dmac_update,
+                                     quiet_vdc5, quiet_gpu, quiet_dspver, quiet_panel, quiet_panel_hs,
+                                     quiet_sdhi, quiet_gps, quiet_subcpu, gate_check)
+        self.plan = plan
+        L.rza_gate_set_cmask(self.c, cmask)
+        self.gen = ctypes.c_int64.from_address(L.rza_gate_gen_ptr(self.c))
+        ung = [i for i, e in enumerate(plan) if e[1] < 0]
+        self.split2 = None
+        if len(ung) == 1:                                 # C-2.2-14: the plan is split at the FIFO update
+            k = ung[0]
+            self.split = (k, plan[k][3], len(self._gate_names))
+            L.rza_gate_set_split(self.c, plan[k][3], int(gate_check))
+            L.rza_gate_set_pre(self.c, self.pre)
+        elif len(ung) == 2 and getattr(self, "_dma_on", False) and not self.dma_check:
+            # C-2.3: and at the DMA streams (C): part 1, FIFO, part 2 (complete_pending), DMA, part 3
+            k, k2 = ung
+            self.split = (k, plan[k][3], len(self._gate_names))
+            self.split2 = (k2, plan[k2][3])
+            L.rza_gate_set_split(self.c, plan[k][3], int(gate_check))
+            L.rza_gate_set_split2(self.c, plan[k2][3])
+            L.rza_gate_set_pre(self.c, self.pre)
+
+    def _ic705_plan(self, bus, gated, ungated, quiet_riic, quiet_dmac, quiet_dmac_update, quiet_vdc5, quiet_gpu,
+                    quiet_dspver, quiet_panel, quiet_panel_hs, quiet_sdhi, quiet_gps, quiet_subcpu, gate_check) -> int:
+        """The IC-705's machine.Bus._advance_rest as gated / ungated entries (before 3-1 the body of _build_plan;
+        moved unchanged). Returns the mask of gates whose update and quiet time are in C."""
+        L = self.L
         pb = bus.ports.P
         pport = lambda n: tuple((pb + o + 4 * n, pb + o + 4 * n + 4) for o in (0, 0x100, 0x300, 0x800))   # Pn PSRn PMn PMSRn
         self.pre = 0
@@ -2701,24 +2884,7 @@ class CBus:
         if "sdhi" in bus.__dict__:
             gated(bus.sdhi.update, bus.sdhi.base, bus.sdhi.base + 0x100, quiet_sdhi, "sdhi")      # C-2.2-14
             self._sdhi_reads(bus, len(self._gate_names) - 1)
-        self.plan = plan
-        L.rza_gate_set_cmask(self.c, cmask)
-        self.gen = ctypes.c_int64.from_address(L.rza_gate_gen_ptr(self.c))
-        ung = [i for i, e in enumerate(plan) if e[1] < 0]
-        self.split2 = None
-        if len(ung) == 1:                                 # C-2.2-14: the plan is split at the FIFO update
-            k = ung[0]
-            self.split = (k, plan[k][3], len(self._gate_names))
-            L.rza_gate_set_split(self.c, plan[k][3], int(gate_check))
-            L.rza_gate_set_pre(self.c, self.pre)
-        elif len(ung) == 2 and getattr(self, "_dma_on", False) and not self.dma_check:
-            # C-2.3: and at the DMA streams (C): part 1, FIFO, part 2 (complete_pending), DMA, part 3
-            k, k2 = ung
-            self.split = (k, plan[k][3], len(self._gate_names))
-            self.split2 = (k2, plan[k2][3])
-            L.rza_gate_set_split(self.c, plan[k][3], int(gate_check))
-            L.rza_gate_set_split2(self.c, plan[k2][3])
-            L.rza_gate_set_pre(self.c, self.pre)
+        return cmask
 
     def _sdhi_reads(self, bus, g) -> None:
         """C-2.13 stage 3: Sdhi.update depends on a pending command (its due time) and on the asserted interrupt
@@ -2825,10 +2991,11 @@ class CBus:
         mt.__class__ = CMtu2
         self._attach_fifo(bus, CScif, CRspi)
         bus._tk = self._tk
-        bus.__class__ = CTicksBus
+        bus.__class__ = ticks_class(type(bus))
 
     def _attach_fifo(self, bus, CScif, CRspi) -> None:
-        """SCIF 0..4 and RSPI 0..4: their FIFOs and times move into C (C-2.2-4)."""
+        """SCIF 0..4 (IC-705) or 0..7 (IC-7300) and RSPI 0..4: their FIFOs and times move into C
+        (C-2.2-4; 3-2: 8 SCIF channels, their RXI / TXI from the bus's Scif objects)."""
         from .machine import Rspi
         L, c = self.L, self.c
         # the state first (the models may already be C ones, from an earlier attach)
@@ -2836,17 +3003,26 @@ class CBus:
                    {k: o.__dict__.pop(k) for k in ("tx", "rx", "rx_paced", "tx_ready_at", "rx_next_at",
                                                     "ready_at", "idle_poll_ticks", "fill") if k in o.__dict__})
                   for o in list(bus.scif) + list(bus.rspi)]
-        self.scal = (ctypes.c_int64 * 80).from_address(L.rza_scal_ptr(c))
-        for i in range(15 + 10):
+        ns = len(bus.scif)
+        if ns > NSCIF or len(bus.rspi) != NRSPI or any(o.n != i for i, o in enumerate(bus.scif)):
+            raise ValueError(f"C FIFOs: SCIF 0..{NSCIF - 1} in order and {NRSPI} RSPI channels")
+        rxi = (ctypes.c_uint32 * NSCIF)(*[o.RXI.get(o.n, 0) for o in bus.scif])
+        txi = (ctypes.c_uint32 * NSCIF)(*[o.TXI.get(o.n, 0) for o in bus.scif])
+        if L.rza_scif_config(c, ns, rxi, txi):
+            raise ValueError("rza_scif_config")
+        self.nscif = ns
+        nscal = (NSCIF + NRSPI) * 8
+        self.scal = (ctypes.c_int64 * nscal).from_address(L.rza_scal_ptr(c))
+        for i in range(RSPI_BUF + 2 * NRSPI):
             L.rza_buf_clear(c, i)
-        for k in range(80):
+        for k in range(nscal):
             self.scal[k] = 0
 
         def put(i, data):
             data = bytes(data)
             if data:
                 L.rza_buf_append(c, i, data, len(data))
-        for i, (o, d) in enumerate(states[:5]):
+        for i, (o, d) in enumerate(states[:ns]):
             put(3 * i, d.pop("tx"))
             put(3 * i + 1, d.pop("rx"))
             paced = d.pop("rx_paced", None)
@@ -2858,10 +3034,10 @@ class CBus:
             if "rx_next_at" in d:
                 self.scal[i * 8 + 2], self.scal[i * 8 + 3] = d.pop("rx_next_at"), 1
             o.__class__ = CScif
-        for j, (o, d) in enumerate(states[5:]):
-            k = (5 + j) * 8
-            put(15 + 2 * j, d.pop("tx"))
-            put(16 + 2 * j, d.pop("rx"))
+        for j, (o, d) in enumerate(states[ns:]):
+            k = (NSCIF + j) * 8
+            put(RSPI_BUF + 2 * j, d.pop("tx"))
+            put(RSPI_BUF + 1 + 2 * j, d.pop("rx"))
             self.scal[k], self.scal[k + 3] = d.pop("ready_at"), d.pop("fill")
             if "idle_poll_ticks" in d:
                 self.scal[k + 1], self.scal[k + 2] = d.pop("idle_poll_ticks"), 1
@@ -2870,6 +3046,44 @@ class CBus:
             self.scal[k + 5] = int(o.__dict__.get("select_end") is not None)
             o.__class__ = CRspi
         L.rza_fifo_enable(c, 1)
+
+    def _attach_syncrx(self, sy, default: bytes) -> None:
+        """4-3: a synchronous receive peer (board7300.SyncRx on its SCIF channel, after _attach_fifo) moves into C:
+        its usual receive (the 4 bytes `default`) is done by rzabus.c sync_write; Python answers version requests
+        and queued or sourced answers, as before. IC705_C_SYNC=0 keeps it in Python."""
+        self._sy = None
+        hooks = self.bus.write_hooks
+        ha = sy.scif.base + 0x08
+
+        def rehook() -> None:                       # the SCSCR hook calls _scr of the object's class of now
+            h = hooks.get(ha)
+            if h is not None and getattr(h[1], "__self__", None) is sy and h[1].__name__ == "_scr":
+                hooks[ha] = (h[0], sy._scr)
+        old = type(sy).__dict__.get("_drain")
+        if old is not None:                         # from an earlier attach: what the old C bus did, into Python
+            sy._drain()
+            sy.__dict__.pop("_cb", None)
+            object.__dict__["__class__"].__set__(sy, type(sy).__mro__[1])
+            rehook()
+        a = (ctypes.c_int64 * 16).from_address(self.L.rza_sync_ptr(self.c))
+        for i in range(16):
+            a[i] = 0
+        self.L.rza_sync_clear(self.c)
+        if os.environ.get("IC705_C_SYNC") == "0" or len(default) != 4:
+            return
+        self.sy_arr = a
+        d = sy.__dict__
+        a[SY_CH] = sy.scif.n
+        a[SY_PREV], a[SY_SEEN] = d["prev"], d["seen"]
+        a[SY_DEF] = int.from_bytes(default, "little")
+        self.sy_default = bytes(default)
+        sy.__class__ = sync_class(type(sy))
+        d["_cb"] = self
+        rehook()
+        sy._need()
+        a[SY_ON] = 1
+        self._sy = sy
+        self._sig = None
 
     def _peer(self, ch: int, byte: int) -> int:
         try:
@@ -3236,7 +3450,7 @@ class CBus:
         if sig == self._sig:
             return
         b = self.bus
-        grows, trows = gic_rows(), {**timer_rows(), **fifo_rows()}
+        grows, trows = gic_rows(), {**timer_rows(), **fifo_rows(getattr(self, "nscif", 5))}
         if getattr(self, "_ports_on", False):
             trows.update(port_rows())               # C-2.2-15
         dm = self._dmac_mode()
@@ -3246,6 +3460,12 @@ class CBus:
             trows[("W", 0xE8005860)] = (2, 8, 0)    # C-2.9: ADCSR (adc_sync gives the values)
         if self.__dict__.get("_gp") is not None:
             trows[("W", GP_FIFO)] = (4, 9, 0)       # C-2.15: the R-GPVG command FIFO
+        sy = self.__dict__.get("_sy")
+        if sy is not None:
+            a = sy.scif.base + 0x08                   # 4-3: SCSCR of the synchronous receive channel
+            h = b.write_hooks.get(a)
+            if h is not None and getattr(h[1], "__self__", None) is sy and getattr(h[1], "__name__", "") == "_scr":
+                trows[("W", a)] = (2, 10, 0)
         self.L.rza_dmac_config(self.c, int(dm == 2))
 
         def rows(hooks, kind):

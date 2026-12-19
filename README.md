@@ -1,4 +1,4 @@
-# IC-705 firmware emulator (unofficial)
+# IC-705 / IC-7300 firmware emulator (unofficial)
 
 [日本語](README.ja.md)
 
@@ -6,26 +6,32 @@ A PC emulator that boots the **stock firmware of the Icom IC-705** on a model of
 (Renesas RZ/A1H, Arm Cortex-A9) and of the chips around it. It shows the radio's screen in a window,
 takes touches and key presses, and can be driven from scripts and tests. **It has no receiver, no
 transmitter, no Bluetooth, no Wi-Fi and no USB, and the GPS is only a stand-in that reports the time
-and position you type in**: see the table in [section 8](#8-what-is-emulated-and-what-is-not).
+and position you type in**: see the table in [section 8](#8-what-is-emulated-and-what-is-not). **It also runs the IC-7300's stock
+firmware** ([section 12](#12-ic-7300)).
 
-**This is not an Icom product.** It is not made, endorsed or supported by Icom Inc. "Icom" and
-"IC-705" are trademarks of Icom Inc.; they are used here only to say which radio's firmware this
-emulator runs. See [NOTICE.md](NOTICE.md).
+**This is not an Icom product.** It is not made, endorsed or supported by Icom Inc. "Icom",
+"IC-705" and "IC-7300" are trademarks of Icom Inc.; they are used here only to say which radios'
+firmware this emulator runs. See [NOTICE.md](NOTICE.md).
 
 > **No firmware is included.** Nothing in this repository is copied from Icom's firmware, manuals or
 > other files, and nothing made from the firmware (flash images, EEPROM images, snapshots,
 > screenshots) should be committed or shared.
 
-> **The emulator reads flash images, not update files.** Icom's firmware update files (`.dat`) are obfuscated and do not run in this emulator as they
+> **For the IC-705 the emulator reads flash images, not update files.** Icom's IC-705 firmware update files (`.dat`) are obfuscated and do not run in this emulator as they
 > are. What the emulator reads are the flash images after the obfuscation has been removed. Prepare
 > the images yourself, from an update file you obtained yourself. How to remove the obfuscation, and
 > any tool for it, are outside the scope of this project: they are not in this repository, and
 > questions about them will not be answered. Do not write or attach such methods, the firmware, or
 > anything made from it in Issues or Pull Requests; they will be deleted.
 
+> **The IC-7300 update file is not obfuscated.** The emulator reads an IC-7300 update file you
+> obtained yourself from Icom as it is, or makes it into a flash image with `tools/ic7300dat`
+> (section 12). Nothing in this repository downloads update files, and no part of the firmware is in it.
+
 ## 1. What you have to provide
 
-Read this section first: the emulator does nothing without these. The file names below are the ones the
+Read this section first: the emulator does nothing without these. Sections 1 to 11 are about the
+IC-705; for the IC-7300 see section 12. The file names below are the ones the
 commands of this README use for Japanese 1.40; for another version use names of your own (for example
 `work/705E141.flash.bin`) and give them to the commands.
 
@@ -125,7 +131,9 @@ The window (screen, keys, knobs; click = touch):
 .venv\Scripts\python -m emu_unicorn.gui work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin
 ```
 
-The radio boots to its main screen after about 6 seconds of emulated time. The red "TX" box at the
+The window finds from the file which radio it is for (an IC-705 or IC-7300 flash image, or an IC-7300
+update file; `tools/rza1h/radio_detect.py`; when it cannot, choose with `--radio ic705` or
+`--radio ic7300`). The radio boots to its main screen after about 6 seconds of emulated time. The red "TX" box at the
 top left is drawn by the firmware itself; the same box was seen on a real radio while receiving (its
 meaning is not known). It does not mean that anything transmits. Settings in the window:
 speed (1x or as fast as possible), GPS time and position for the emulated GPS receiver, an SD card
@@ -254,7 +262,8 @@ Then:
 .venv\Scripts\python -m unittest discover -s emu_unicorn -t .
 ```
 
-The first set needs no firmware (models of the peripherals, DMA, SD card, display, GPU). The second
+The first set needs no firmware (models of the peripherals, DMA, SD card, display, GPU, the IC-7300
+update file tool). For the IC-7300's tests see section 12. The second
 set runs the firmware where the files of steps 3, 4 and the snapshot are present and skips those
 tests otherwise; some need the patched Unicorn (section 6) and are skipped with the PyPI one.
 
@@ -280,7 +289,7 @@ a simple stand-in.
 | **Wireless LAN (Wi-Fi)** | **Not emulated** |
 | **USB** (audio, serial, CI-V over USB) and the **CI-V** jack | **Not emulated** |
 | Speaker, microphone, headphone and other jacks | **Not emulated**; audio goes in and out only as sample files |
-| Firmware update, writing to a real radio | **Not possible.** This repository has no tool that reads or writes a firmware file and never talks to a radio |
+| Firmware update, writing to a real radio | **Not possible.** Nothing here talks to a radio or writes to one. There is no tool that reads or writes an IC-705 firmware file (the IC-7300 update file tool: section 12) |
 
 Timing is approximate. On the development PC with the patched Unicorn the emulated radio ran at about
 1.3–1.5 times real time (the window can hold it to 1x); with the PyPI Unicorn it is several times
@@ -306,6 +315,7 @@ they are kept unchanged for compatibility of the files.
 - Whether Icom's terms for the firmware download allow its use in an emulator (section 1).
 - Operating systems other than Windows 11 x64; Python versions other than 3.14.
 - That every function of the radio behaves as on a real IC-705.
+- For the IC-7300: "Not verified with the IC-7300" in section 12.
 
 ## 10. License
 
@@ -338,3 +348,105 @@ versions was used; `pip install` itself was not repeated). The steps were follow
 
 Not checked: the window, menus, SD card and GPS with 1.41 E; `pip install` from an empty environment;
 the build of the patched Unicorn (section 6) in a clean folder.
+
+## 12. IC-7300
+
+The emulator also runs the **stock firmware of the Icom IC-7300**: the same main processor (RZ/A1H)
+with the IC-7300's wiring and models of the partners its firmware waits for
+(`tools/rza1h/board7300.py`, `emu_unicorn/run7300.py`).
+
+### What you have to provide
+
+| What | Where it comes from | Where it goes | Notes |
+| --- | --- | --- | --- |
+| **IC-7300 update file** `work/ic7300/7300_143.dat` | Downloaded by you from Icom's page; nothing in this repository fetches it | `work/ic7300/` | Not obfuscated: the emulator reads it as it is. Never commit it. |
+| Initialised EEPROM image `work/ic7300/eeprom_after_init.bin` (64 KiB) | Made by you: one first boot in the emulator (below) | `work/ic7300/` | Derived from the firmware: keep it local. |
+
+No second serial flash image and no sub-CPU image are needed, unlike the IC-705.
+
+| Firmware | Status |
+| --- | --- |
+| 1.43 | **Verified**: boots to the main screen; front keys and dials, menus, power off and on, A/B side switching (the tests below). |
+| Other versions | **Not verified.** The addresses in `emu_unicorn/run7300.py` and `bootcheck7300.py` were found in 1.43. |
+
+### The update file tool
+
+```powershell
+.venv\Scripts\python -m tools.ic7300dat check work\ic7300\7300_143.dat
+.venv\Scripts\python -m tools.ic7300dat flash work\ic7300\7300_143.dat work\ic7300\7300_143.flash.bin
+.venv\Scripts\python -m tools.ic7300dat split work\ic7300\7300_143.dat work\ic7300\split
+```
+
+`check` checks the lengths, the four MD5s and the packed (LZSS) contents (about 1 s). `flash` writes the
+16 MiB flash image (`--sides ab` adds side B, `--active b` the mark that makes it the side in use).
+`split` writes the parts. Everything they write is made from the firmware: keep it under `work\`. The
+emulator's commands and the window take the update file or the image as they are.
+
+### Make the initialised EEPROM (once)
+
+From an empty EEPROM the IC-7300 boots to its main screen and writes its EEPROM; save it (about 10 s):
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.bootcheck7300 work\ic7300\7300_143.dat --save-eeprom work\ic7300\eeprom_after_init.bin
+```
+
+### Run
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.gui work\ic7300\7300_143.dat --eeprom work\ic7300\eeprom_after_init.bin
+```
+
+The window finds from the file that it is for the IC-7300 (section 5). After power-on the main screen
+comes within a few seconds of emulated time. The front keys, the main dial, MULTI, TWIN PBT and AF
+RF/SQL work with the mouse; holding POWER switches the radio off, pressing it again on. TRANSMIT and
+TUNER are drawn and do nothing. The SD card image of Settings is `work\emu_gui7300_sd.img` (there are no
+GPS items).
+
+Check that a boot reaches the main screen without the window (prints counts and a hash of the RAM;
+`--shot` writes PNGs):
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.bootcheck7300 work\ic7300\7300_143.dat --eeprom work\ic7300\eeprom_after_init.bin --shot work\ic7300\boot
+```
+
+A correct start (1.43): `main loop passes` and `key scans` in the thousands, `GPU words 9874`,
+`front unit frames from the program 6`, `side flag ... 1 (1 = A, 0 = B)`, and the `GR2` picture shows
+`USB` and `FIL2` at the top, **14.100.00** in large digits, `VFO A`, and the S-meter and Po scales (the
+red "TX" box at the top left does not mean transmitting, as on the IC-705).
+
+### Tests
+
+```powershell
+.venv\Scripts\python -m unittest tests.test_ic7300dat tests.test_board7300 tests.test_radio_detect
+$env:IC7300_EMU = "1"; .venv\Scripts\python -m unittest emu_unicorn.test_ic7300_sides
+```
+
+The first set needs no firmware (made-up update files; with your update file in `work\ic7300\` it is
+checked too). The second uses the update file and the EEPROM image and switches A -> B -> A with the
+firmware's own code and watchdog resets (about a minute on the development PC).
+
+### What is emulated and what is not (differences from section 8)
+
+| Part of the IC-7300 | In the emulator |
+| --- | --- |
+| Main processor and stock firmware, display and touch panel, EEPROM, SD card | **Emulated** (the same models as for the IC-705) |
+| Front unit (keys, dials, knobs, touch) | A model of how the firmware sees it (it sends back a status table). Some keys were not seen working (marked [?] in `emu_unicorn/gui_ic7300.py`) |
+| Receiver, transmitter, DSP / FPGA | **Not emulated.** Version queries of the DSP and others are answered with the version text read from your firmware (not kept in this repository) |
+| The two CI-V lines | The characters sent come back; no other device is there |
+| USB, LAN, speaker and other jacks | **Not emulated** |
+| Transmitting | **Not present.** TRANSMIT and TUNER do nothing; the transmit request input stays "no request" |
+
+### An update file with another program
+
+`with_program` of `tools/ic7300dat` makes an update file from yours with another program of the same
+length in place of Icom's (packed the same way, its checksum made again; everything else is your file as
+it is). It is there so that the tool that builds a file for a radio and the emulator that runs it use the
+same bytes from one step. How such a tool is used is described with that tool. Nothing in this
+repository writes to a radio; whether to put a file on a radio is the user's own decision, at the user's
+own risk ([NOTICE.md](NOTICE.md)).
+
+### Not verified with the IC-7300
+
+- Firmware versions other than 1.43.
+- The front keys marked [?], the SD card copy menus, long runs.
+- Running an update file made by `with_program` on a radio (not tried in this repository).

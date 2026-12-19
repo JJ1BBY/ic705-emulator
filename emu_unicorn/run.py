@@ -56,13 +56,19 @@ def _use_c(name: str, c: bool | None, ok_fn) -> bool:
 
 
 class UnicornMachine:
-    def __init__(self, flash: bytes, c: bool | None = None):
+    def __init__(self, flash: bytes, c: bool | None = None, bus: "M.Bus | None" = None):
         """c: True requires the C version, False the Python version, None (default) the C
         version when it can be built/loaded (environment IC705_C_BUS / IC705_C_EXC: "0" Python,
         "1" required). The Python version is the reference (compare.py) and the only one with
-        track_pc, diagnostics and the Bus.seen / code-hook measuring tools."""
+        track_pc, diagnostics and the Bus.seen / code-hook measuring tools.
+        bus: another radio's wiring of the models (tools/rza1h/board7300.py); None is the
+        IC-705's machine.Bus. The C register space runs another bus only when the bus names its own
+        parts and update plan for it (c_parts and c_plan, tools/rza1h/rzabus.py CBus.attach);
+        otherwise another bus needs c=False."""
         if len(flash) != M.FLASH_SIZE:
             raise ValueError(f"flash image must be {M.FLASH_SIZE} bytes")
+        if bus is not None and c is not False and not (hasattr(bus, "c_parts") and hasattr(bus, "c_plan")):
+            raise ValueError("this bus has no C wiring (c_parts, c_plan): it runs only with c=False (Python version)")
         uc = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
         uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_A9)
         # C-2.4 (c): 4 KiB target pages. Unicorn 2.1.4 leaves QEMU's ARM page size at its minimum,
@@ -73,7 +79,7 @@ class UnicornMachine:
         uc.mem_map(M.FLASH_BASE, M.FLASH_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
         uc.mem_write(M.FLASH_BASE, flash)
         uc.mem_map(M.RAM_BASE, M.RAM_SIZE)
-        self.bus = M.Bus()
+        self.bus = M.Bus() if bus is None else bus
         self.bus.mem_read = lambda a, n: bytes(uc.mem_read(a, n))
         self.bus.mem_write = lambda a, d: uc.mem_write(a, d)
         # C-2.2-1: the slice loop and the register space in C (IC705_C_BUS=1);

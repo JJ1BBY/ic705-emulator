@@ -972,7 +972,7 @@ class Dmac:
         if (channel_of(src) is not None or channel_of(dst) is not None) and "ssif" in self.bus.__dict__:
             # SSIF audio in continuous mode: transfers happen at the audio rate (update())
             self.__dict__.setdefault("streams", {})[n] = {
-                "base": base, "set": 0, "due": self.bus.ticks + self.bus.ssif.frame_ticks(max(count, 8) // 8)}
+                "base": base, "set": 0, "due": self.bus.ticks + self.bus.ssif.frame_ticks(self.bus.ssif.frames_in(count))}
             return
         if 0xE800C804 <= src < 0xE800F000 and (src - 0xE800C804) % 0x800 == 0:
             # receive DMA from an RSPI SPDR: the bytes exist
@@ -1057,7 +1057,7 @@ class Dmac:
         if not cfg >> 30 & 1:                           # REN = 0: one set only
             del streams[n]
             return False
-        st["due"] += ssif.frame_ticks(max(count, 8) // 8)
+        st["due"] += ssif.frame_ticks(ssif.frames_in(count))
         return True
 
     def resume_streams(self) -> None:
@@ -1071,7 +1071,7 @@ class Dmac:
             if cfg >> 30 & 1 and (channel_of_safe(src) is not None or channel_of_safe(dst) is not None):
                 count = self.bus._get(base + 0x08, 4)
                 streams.setdefault(n, {"base": base, "set": 0,
-                                       "due": self.bus.ticks + self.bus.ssif.frame_ticks(max(count, 8) // 8)})
+                                       "due": self.bus.ticks + self.bus.ssif.frame_ticks(self.bus.ssif.frames_in(count))})
 
     def next_event(self):
         streams = self.__dict__.get("streams")
@@ -1473,6 +1473,11 @@ class Rgpvg:
         w, h = (size >> 16) + 1, (size & 0xFFFF) + 1
         # 0x0818 = destination position x << 16 | y (GPU rows, bottom up)
         x, y = (pos >> 16) & 0xFFFF, pos & 0xFFFF
+        # 0x081C = source position, the same way: the IC-7300 draws its screen in the right half of a
+        # 960 x 552 surface and copies it from (480, 1) to (0, 0) and on to the display; its message
+        # window comes from (376, 273). The IC-705 leaves it 0 (its copies are unchanged).
+        spos = regs.get(0x081C, 0)
+        sx, sy = (spos >> 16) & 0xFFFF, spos & 0xFFFF
         dst, dstr = regs.get(0x0010, 0), signed(regs.get(0x0014, 0))
         # 0x0208 is the destination's format (3 = RGB565, 0x0B = 8-bit,
         # 0x41 = 32-bit); 0x0018 can be left over from an earlier surface
@@ -1495,13 +1500,13 @@ class Rgpvg:
                     self.bus.mem_write(dst + dstr * row + 2 * x, fill)
                 return
             src, sst = regs.get(0x0200, 0), signed(regs.get(0x0204, 0))
-            if regs.get(0x0208) == 0x03 and src and abs(sst) >= 2 * w and self.bus.mem_read:
+            if regs.get(0x0208) == 0x03 and src and abs(sst) >= 2 * (sx + w) and self.bus.mem_read:
                 # RGB565 copy from the source's origin to (x, y): the UI
                 # composes the display from layers and sub-surfaces this way
                 self._flash_source(src, "copy")
                 for row in range(min(h, 1024)):
                     try:
-                        data = self.bus.mem_read(src + sst * row, 2 * w)
+                        data = self.bus.mem_read(src + sst * (sy + row) + 2 * sx, 2 * w)
                     except Exception:
                         # a source row outside the memory map: the firmware draws the opening picture
                         # (flash 0xFC0000, 480 x 272) in strips of 34 rows and asks for a ninth strip,
@@ -1516,7 +1521,7 @@ class Rgpvg:
             # (checked against images in the flash). Copy (0x0110 bit0) or
             # clear, then remember the destination: the next image list draws it
             src, sst = regs.get(0x0200, 0), signed(regs.get(0x0204, 0))
-            copy = regs.get(0x0110, 0) & 1 and src and abs(sst) >= w * bpp
+            copy = regs.get(0x0110, 0) & 1 and src and abs(sst) >= (sx + w) * bpp
             # copies go to the position 0x0818 (x << 16 | y): a button face
             # is assembled from one narrow piece copied side by side (5 x 43
             # sixteen times, 4 pixels apart, in the mode list), and the image
@@ -1530,7 +1535,7 @@ class Rgpvg:
                 self._flash_source(src, "copy8")
             for row in range(h):
                 clear = struct.pack("<I", regs.get(0x080C, 0))[:bpp] * w
-                data = self.bus.mem_read(src + sst * row, w * bpp) if copy else clear
+                data = self.bus.mem_read(src + sst * (sy + row) + sx * bpp, w * bpp) if copy else clear
                 self.bus.mem_write(dst + dstr * (y + row) + x * bpp, data)
             ext = self.__dict__.setdefault("copied", {})
             if not copy:
