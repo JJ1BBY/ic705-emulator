@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import ctypes
+import mmap
 import os
 import sys
 import zlib
@@ -78,7 +80,10 @@ class UnicornMachine:
         uc.ctl_set_page_size(4096)
         uc.mem_map(M.FLASH_BASE, M.FLASH_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
         uc.mem_write(M.FLASH_BASE, flash)
-        uc.mem_map(M.RAM_BASE, M.RAM_SIZE)
+        # the RAM in a buffer of our own (page-aligned): the C slice loop reads it without Unicorn (cfast/spin.c)
+        self._ram_map = mmap.mmap(-1, M.RAM_SIZE)
+        self.ram = (ctypes.c_uint8 * M.RAM_SIZE).from_buffer(self._ram_map)
+        uc.mem_map_ptr(M.RAM_BASE, M.RAM_SIZE, unicorn.UC_PROT_ALL, ctypes.addressof(self.ram))
         self.bus = M.Bus() if bus is None else bus
         self.bus.mem_read = lambda a, n: bytes(uc.mem_read(a, n))
         self.bus.mem_write = lambda a, d: uc.mem_write(a, d)
@@ -86,7 +91,9 @@ class UnicornMachine:
         # the windows are then mapped by emu_unicorn/cfast/cslice.py
         from emu_unicorn.cfast import cexc as _cexc_probe, cslice as _cslice_probe
         c_bus = _use_c("IC705_C_BUS", c, _cslice_probe.available)
-        for base, size, _ in M.PERIPHERAL_WINDOWS:
+        for base, size in self.bus.extra_ram:
+            uc.mem_map(base, size)
+        for base, size, _ in self.bus.windows:
             if c_bus:
                 break
             if self.use_mmio_map:
@@ -113,8 +120,8 @@ class UnicornMachine:
         self._cexc_mod = None
         self._cs = None
         self.exceptions: list[tuple] = []
-        # The records above are for analysis tools only (compare.py, cfast/test_cexc.py); kept
-        # only when IC705_KEEP_EXC=1 (those tools set it). Kept always they grew
+        # The records above are for analysis tools only (compare.py, the c2*prof scripts,
+        # stopbench); kept only when IC705_KEEP_EXC=1 (those tools set it). Kept always they grew
         # every machine by about 4 MB a second of emulated time (31,000 exceptions a second;
         # 2026-12-18: the window 4.5 GB in 12 minutes, long tests 2-3 GB).
         self.keep_exceptions = os.environ.get("IC705_KEEP_EXC") == "1"
@@ -259,7 +266,7 @@ class UnicornMachine:
         del thumb
 
     # While SPIBSC is in SPI operating mode (CMNCR.MD = 1, e.g. while the
-    # firmware erases and programs the flash), the flash is not memory-mapped
+    # updater erases and programs the flash), the flash is not memory-mapped
     # on the real chip. The flash window is made unreadable then; a read
     # is recorded in flash_reads_while_manual and allowed to continue (the
     # emulator still returns the old contents, the real chip would not).
@@ -311,6 +318,17 @@ class UnicornMachine:
             self._exception(self.uc, 5, None)
         self.irqs_taken += 1
 
+    # Standby (the C version: cfast/cslice.c at_wfi; the Python version: run7300.sleep_at_standby).
+    asleep = False                     # the CPU sleeps at a WFI with the chip in standby
+    standby_press: tuple | None = None # (hold ticks or None,): press POWER when the CPU next goes to sleep
+
+    def press_power_now(self) -> None:
+        (hold,), self.standby_press = self.standby_press, None
+        if hold is None:
+            self.bus.power_key()
+        else:
+            self.bus.power_key(hold_ticks=hold)
+
     def _drain_exceptions(self) -> None:
         """Move the exceptions recorded in C into self.exceptions (in order)."""
         if self._cexc is not None:
@@ -345,7 +363,8 @@ class UnicornMachine:
                 # the peripheral state is in the bus models; the windows'
                 # backing memory only exists with use_mmio_map = False
                 "windows": ([] if self.use_mmio_map else
-                            [bytes(self.uc.mem_read(b, n)) for b, n, _ in M.PERIPHERAL_WINDOWS]),
+                            [bytes(self.uc.mem_read(b, n)) for b, n, _ in self.bus.windows]),
+                "extra_ram": [(b, n, bytes(self.uc.mem_read(b, n))) for b, n in self.bus.extra_ram],
                 "bus": dill.dumps(self.bus),
                 "steps_done": self.steps_done,
                 "model_version": M.MODEL_VERSION,
@@ -355,9 +374,11 @@ class UnicornMachine:
             self.bus.spibsc.on_mode = self._flash_mode
         path.write_bytes(self.SNAPSHOT_MAGIC + zlib.compress(pickle.dumps(state), 1))
 
-    def load_snapshot(self, path: Path) -> None:
+    def load_snapshot(self, path: Path, card: Path | None = None) -> None:
         """Restore a snapshot made by save_snapshot() on a machine built from the
-        same flash image (only load files you made yourself: this unpickles)."""
+        same flash image (only load files you made yourself: this unpickles).
+        card: the image file to use for the snapshot's SD card, instead of the
+        file it was made with (which would be opened, and made when missing)."""
         import pickle
 
         import dill
@@ -371,14 +392,24 @@ class UnicornMachine:
             warnings.warn(f"{path}: snapshot from model version {ver}, models are now "
                           f"{M.MODEL_VERSION}; it may behave differently (make a new one)",
                           stacklevel=2)
+        bus = dill.loads(state["bus"])
+        if bus.board != self.bus.board:
+            raise ValueError(f"{path} is a snapshot of the {bus.board}, this machine is an {self.bus.board}")
+        if card is not None:
+            if getattr(bus.sdhi, "card", None) is None:
+                raise ValueError(f"{path} has no SD card in it: nothing to use {card} for")
+            bus.sdhi.card.path = str(card)
         self.uc.context_restore(pickle.loads(state["context"]))
         self._nsacr_vfp()                      # snapshots before MODEL_VERSION 15 have NSACR = 0
         self.uc.mem_write(M.RAM_BASE, state["ram"])
+        for b, n in bus.extra_ram:                 # (not in older snapshots: zeros)
+            blob = next((d for b_, n_, d in state.get("extra_ram", ()) if (b_, n_) == (b, n)), bytes(n))
+            self.uc.mem_write(b, blob)
         if not self.use_mmio_map:
-            for (b, _, _), blob in zip(M.PERIPHERAL_WINDOWS, state["windows"]):
+            for (b, _, _), blob in zip(bus.windows, state["windows"]):
                 self.uc.mem_write(b, blob)
         uc = self.uc
-        self.bus = dill.loads(state["bus"])
+        self.bus = bus
         # analysis scripts may have patched methods on the instance (bus._note,
         # bus.advance); those closures refer to the old machine, so drop them
         for name in list(vars(self.bus)):
@@ -388,6 +419,7 @@ class UnicornMachine:
         self._attach_spibsc()
         self.bus.mem_read = lambda a, n: bytes(uc.mem_read(a, n))
         self.bus.mem_write = lambda a, d: uc.mem_write(a, d)
+        self.bus.loaded()
         if self._cs is not None:
             self._cs.attach(self.bus)          # the registers move into C
         self.steps_done = state["steps_done"]
@@ -409,7 +441,8 @@ class UnicornMachine:
     adaptive = True
     # T-3: after an IRQ was taken, a slice of SHORT_SLICE instructions (at most SHORT_BUDGET in a
     # row) while another interrupt waits behind the running handler, so that it is taken soon
-    # after the handler's EOI (a real GIC signals it at once); 0 = off
+    # after the handler's EOI (a real GIC signals it at once); 0 = off. The slice after a short one
+    # starts at `chunk` again
     SHORT_SLICE = 256
     SHORT_BUDGET = 8
     _tick_rest = 0
@@ -485,8 +518,8 @@ class UnicornMachine:
                 hs.frames_at = max(0, hs.frames_at - (n - len(keep)))
 
     def _empty_gic_trace(self) -> None:
-        """The GIC's record of every raise / ack / eoi (gic.trace; read by compare.py, which sets
-        IC705_KEEP_EXC=1). About 60,000 entries a second of emulated time
+        """The GIC's record of every raise / ack / eoi (gic.trace; read by compare.py, stopbench
+        and t1probe, which set IC705_KEEP_EXC=1). About 60,000 entries a second of emulated time
         (1 MB); kept it grew the window to 4.8 GB in 38 minutes and then took 4 GB more at once
         (the C buffer doubles, 2026-12-18)."""
         g = getattr(self.bus, "gic", None)
@@ -522,6 +555,7 @@ class UnicornMachine:
                 nxt = self.bus.next_event()
                 if nxt is not None:
                     n = min(n, max(chunk, (nxt - self.bus.ticks) * self.INSNS_PER_TICK))
+            was_short = short_next
             if short_next:
                 n = min(n, self.SHORT_SLICE)
             mmio0, irq0 = self.mmio_count, self.irqs_taken
@@ -580,7 +614,9 @@ class UnicornMachine:
             if self.chain_on:
                 from emu_unicorn.cfast.chain import chain_step
                 self.chain_h = chain_step(self.chain_h, self.bus.ticks, pc, 1 if irq else 0, taken)
-            if self.adaptive and self.mmio_count == mmio0 and self.irqs_taken == irq0:
+            if was_short:                 # inside an interrupt's handler: not quiet time (cslice.c says more)
+                span = chunk
+            elif self.adaptive and self.mmio_count == mmio0 and self.irqs_taken == irq0:
                 span = min(span * 2, self.MAX_CHUNK)
             else:
                 span = chunk
@@ -601,49 +637,6 @@ class UnicornMachine:
                 "pc": self.pc(), "thumb": self.thumb()}
 
 
-# Fields the start-up code compares to decide whether the EEPROM holds valid
-# settings (notes/emulator.md). The bytes are copied from the program at run
-# time, never stored in this repository. Where they are in the program differs
-# between versions (Japanese 1.40: signature block at 0x202E27B9; export 1.41:
-# 0x318 bytes later), so they are found by their layout (`eeprom_fields`):
-#   signature block  128 bytes starting with "SX4075 V" (compared by 0x20077D78 in 1.40)
-#   version string    16 bytes at signature + 0x80, also "SX4075 V..." (0x20077DC8 in 1.40)
-#   format name       16 bytes at the address stored at signature - 0x21, a string
-#                     starting with "IcomCloneFormat" (0x20077F80 in 1.40)
-PROGRAM_BASE = 0x20005000
-SIGNATURE_TO_VERSION = 0x80
-SIGNATURE_TO_NAME_POINTER = -0x21
-EEPROM_CONSTANTS = [(0x355A1, b"\x06")]   # format number, compared with 6 (0x2002D674 in 1.40)
-
-
-def eeprom_fields(program: bytes) -> list[tuple[int, bytes]]:
-    """(logical EEPROM address, bytes) of the fields that mark the EEPROM as formatted, found in
-    `program` (the decompressed program, loaded at PROGRAM_BASE)."""
-    tag = b"SX4075 V"
-    found = []
-    i = program.find(tag)
-    while i >= 0:
-        v, p = i + SIGNATURE_TO_VERSION, i + SIGNATURE_TO_NAME_POINTER
-        if p >= 0 and program[v:v + len(tag)] == tag:
-            name_at = int.from_bytes(program[p:p + 4], "little") - PROGRAM_BASE
-            if 0 <= name_at < len(program) and program[name_at:name_at + 15] == b"IcomCloneFormat":
-                found.append((i, v, name_at))
-        i = program.find(tag, i + 1)
-    if len(found) != 1:
-        raise ValueError(f"the EEPROM format fields were not found in the program ({len(found)} candidates)")
-    sig, ver, name = found[0]
-    return [(0x3FCC0, program[ver:ver + 16]),         # firmware version string
-            (0x3FF80, program[sig:sig + 128]),        # signature block
-            (0x3D430, program[name:name + 16])]       # format name
-
-
-def format_eeprom(m: UnicornMachine, flash: bytes) -> None:
-    from tools.rza1h.program_image import program_extract
-    from tools.rza1h.peers import eeprom_write_logical
-    for logical, data in eeprom_fields(program_extract(flash)) + EEPROM_CONSTANTS:
-        eeprom_write_logical(m.bus.i2c_bus0, logical, data)
-
-
 def eeprom_image(m: UnicornMachine) -> bytes:
     """The 2 Mbit EEPROM (I2C 0x50-0x53, 64 KiB each) as one 256 KiB image."""
     mem = m.bus.i2c_bus0
@@ -651,10 +644,12 @@ def eeprom_image(m: UnicornMachine) -> bytes:
 
 
 def load_eeprom(m: UnicornMachine, image: bytes) -> None:
+    from tools.rza1h.peers import eeprom_match_bands
     mem = m.bus.i2c_bus0
     for i, dev in enumerate(range(0x50, 0x54)):
         mem.pointer_bytes[dev] = 2
         mem.memory[dev] = bytearray(image[i * 0x10000:(i + 1) * 0x10000])
+    eeprom_match_bands(mem)
 
 
 def attach_spi_flash(m: UnicornMachine, image: bytes, channel: int = 4):
@@ -709,18 +704,18 @@ def main(argv=None) -> int:
     ap.add_argument("--log", type=int, default=0, help="print the first N MMIO accesses")
     ap.add_argument("--load", type=Path, help="resume from a snapshot made with --save")
     ap.add_argument("--save", type=Path, help="write a snapshot at the end")
-    ap.add_argument("--formatted-eeprom", action="store_true",
-                    help="start with the EEPROM fields that mark it as initialised")
     ap.add_argument("--spi4", type=Path, help="part_a image for the serial flash on RSPI channel 4")
     ap.add_argument("--eeprom", type=Path, help="256 KiB EEPROM image to start with (made with --save-eeprom)")
     ap.add_argument("--save-eeprom", type=Path, help="write the EEPROM image at the end")
     ap.add_argument("--screenshot", type=Path, help="write PNGs of the VDC5 layers (path prefix)")
     ap.add_argument("--sd", type=Path, help="SD card image file (created as a 4 GiB FAT32 card if missing)")
     a = ap.parse_args(argv)
-    flash = a.flash.read_bytes()
+    from emu_unicorn.radio import image_of
+    try:
+        flash = image_of(a.flash, "ic705")
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     m = UnicornMachine(flash, c=False)       # diagnostics need the Python version
-    if a.formatted_eeprom and not a.load:
-        format_eeprom(m, flash)
     if a.spi4:
         attach_spi_flash(m, a.spi4.read_bytes())
     if a.eeprom and not a.load:

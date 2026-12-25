@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The emulator service's dial command (D-5b): it turns the dial on the same
-path as emu_unicorn.dials.Dials: MULTI one step = one full quadrature cycle on port 8
+path as emu_unicorn.radio: MULTI one step = one full quadrature cycle on port 8
 bits 10/11 (A first going up), back at rest; MAIN adds to its counter."""
 import unittest
 

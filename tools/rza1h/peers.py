@@ -1,6 +1,6 @@
 """Models of chips on the IC-705 board that talk to the RZ/A1H.
 
-Everything here is inferred from the firmware's behaviour (notes/emulator.md);
+Everything here is inferred from the firmware's behaviour;
 none of it comes from hardware documentation of the IC-705. No CPU emulator
 is imported.
 """
@@ -13,7 +13,12 @@ class I2cTargets:
     Every address answers (ACK) unless listed in `absent`. Each target is a
     register file with an auto-incrementing pointer set by the first
     `pointer_bytes` bytes written; unknown contents read as `fill`.
-    Transactions are logged as (address, 'R'/'W', bytes)."""
+    Transactions are logged as (address, 'R'/'W', bytes).
+
+    `before`: called before a controller in Python uses the targets, when a peer in C may still hold data
+    bytes of the same bus (tools/rza1h/rzabus.py); it hands them on with write_lump / read_lump."""
+
+    before = None
 
     def __init__(self, fill: int = 0xFF):
         self.fill = fill
@@ -33,8 +38,50 @@ class I2cTargets:
     def _mem(self, a: int) -> bytearray:
         return self.memory.setdefault(a, bytearray([self.fill]) * self._size(a))
 
+    def __getstate__(self) -> dict:
+        if self.before is not None:
+            self.before()
+        return {k: v for k, v in self.__dict__.items() if k != "before"}
+
+    def peek(self, n: int) -> bytes:
+        """The next bytes read() would give (up to n; the end of the memory ends them); nothing moves."""
+        if self.addr is None:
+            return b""
+        p = self.pointer.get(self.addr, 0)
+        return bytes(self._mem(self.addr)[p:p + n])
+
+    def read_lump(self, n: int) -> None:
+        """n read()s whose bytes peek() gave."""
+        p = self.pointer.get(self.addr, 0)
+        self.cur += self._mem(self.addr)[p:p + n]
+        self.pointer[self.addr] = (p + n) % self._size(self.addr)
+
+    def write_lump(self, data: bytes) -> None:
+        for b in data:
+            self._write(b)
+
     def start(self, addr_byte: int) -> bool:
-        self.end()
+        if self.before is not None:
+            self.before()
+        return self._start(addr_byte)
+
+    def write(self, byte: int) -> bool:
+        if self.before is not None:
+            self.before()
+        return self._write(byte)
+
+    def read(self) -> int:
+        if self.before is not None:
+            self.before()
+        return self._read()
+
+    def end(self) -> None:
+        if self.before is not None:
+            self.before()
+        self._end()
+
+    def _start(self, addr_byte: int) -> bool:
+        self._end()
         self.addr, self.rw = addr_byte >> 1, "R" if addr_byte & 1 else "W"
         self.addr_left = self.pointer_bytes.get(self.addr, 1) if self.rw == "W" else 0
         if self.addr in self.absent:
@@ -43,7 +90,7 @@ class I2cTargets:
             return False
         return True
 
-    def write(self, byte: int) -> bool:
+    def _write(self, byte: int) -> bool:
         if self.addr is None:
             return False
         self.cur.append(byte)
@@ -58,7 +105,7 @@ class I2cTargets:
             self.pointer[self.addr] = (p + 1) % self._size(self.addr)
         return True
 
-    def read(self) -> int:
+    def _read(self) -> int:
         if self.addr is None:
             return 0xFF
         p = self.pointer.get(self.addr, 0)
@@ -67,7 +114,7 @@ class I2cTargets:
         self.cur.append(b)
         return b
 
-    def end(self) -> None:
+    def _end(self) -> None:
         if self.addr is not None:
             self.log.append((self.addr, self.rw, bytes(self.cur)))
         self.addr, self.cur = None, bytearray()
@@ -184,8 +231,7 @@ class I2cBitBangPeer:
 
 
 class PanelLink:
-    """The sub-CPU on SCIF3 (the model is inferred from the firmware: its code that builds and
-    reads the frames).
+    """The sub-CPU on SCIF3 (the model is inferred from the firmware).
 
     Main -> sub-CPU (send 0x2012087C, frame builder 0x20120790):
       `FB A1 A1 FE`, `FB A2 A2 FE`, `FB A3 A3 FE`, `FB A4 A4 FE`: bare
@@ -284,36 +330,47 @@ class PanelLink:
             self.ready_at = None
     status: bytes | None = None   # class default: older snapshots lack it
 
+    # Bytes 0-2 are the set's own band settings (the SUB CPU keeps them; the main program makes its receive list from
+    # them, 0x20098B50). What each bit of byte 0 does was found by trying them one at a time in the emulator:
+    BAND_30_74 = 0x01           # receives 30-74.8 MHz too (with the 50 MHz band)
+    BAND_VHF_146 = 0x20         # the VHF range ends at 146 MHz (without it: 199.999999)
+    BAND_UHF_430_440 = 0x40     # the UHF range is 430-440 MHz (without it: 400-470)
+    # Together: 0.03-146 and 430-440 MHz, what the Japanese manual gives as the receiver's range (20-1). A real set's
+    # bytes have not been seen; the other bits stay 0.
+    BANDS = bytes([BAND_30_74 | BAND_VHF_146 | BAND_UHF_430_440, 0, 0])
+
     @staticmethod
-    def default_status(version: bytes = b"1.20-J00", monitor: int = 0, temperature: int = 512,
-                       supply: int = 0x300) -> bytes:
-        """A plausible status table: the sub-CPU version in both version slots
-        (bytes 3-8 and 9-14, "b3.b4b5-b6b7b8"; 0x20079A70 wants e.g.
-        "1.20-J00" on the Japanese firmware) and the ten 14-bit monitor values
+    def default_status(monitor: int = 0, temperature: int = 512, supply: int = 0x300) -> bytes:
+        """A plausible status table, still without the sub-CPU's version (version_is()): the ten 14-bit monitor values
         (bytes 31-50, `hi << 7 | lo`) at `monitor`, except bytes 43-44, the
-        temperature, accepted in 7..982 (0x200608CC, "Temp Sensor Defective"
-        otherwise). The other monitor values stay 0: a non-zero one (read by
+        temperature, accepted in 7..982 (0x200608CC, else the program
+        reports its sensor as broken). The other monitor values stay 0: a non-zero one (read by
         0x200B55DC / 0x2000CA84, value >> 2 > 20) changes the start-up path,
         and with all of them at 512 the radio kept starting and shutting
-        down (boot8, notes item 59).
+        down (seen once).
         `supply` goes to bytes 47-48, which the firmware stores at 0x203E1DD2
         and reads as the supply voltage (0x2000D414: value >> 2 below 0x79 =
         low, the "low battery" state that inhibits transmit; 0x84 and up = OK).
         0x300 boots to the normal state with the 10 W scale. Its scale in volts
         is not known."""
         st = bytearray(PanelLink.STATUS_LEN)
-        st[3:9] = version[0:1] + version[2:4] + version[5:8]
-        st[9:15] = st[3:9]
+        st[0:3] = PanelLink.BANDS
         for i in range(31, 51, 2):
             st[i], st[i + 1] = monitor >> 7, monitor & 0x7F
         st[43], st[44] = temperature >> 7, temperature & 0x7F
         st[47], st[48] = supply >> 7, supply & 0x7F
         return bytes(st)
 
+    def version_is(self, version: str) -> None:
+        """The sub-CPU's version 'd.dd-xxx' in both version slots (bytes 3-8 and 9-14, "b3.b4b5-b6b7b8"), unless the
+        status has one: the program compares it (0x20079A70 in 1.40)."""
+        if self.status is not None and not any(self.status[3:15]):
+            six = (version[0] + version[2:4] + version[5:8]).encode("ascii")
+            self.status = self.status[:3] + 2 * six + self.status[15:]
+
     # Key matrix rows 0 and 1 are status bytes 51 and 52 (0x201214D0 decodes
-    # them; the key scanner 0x2007F010 maps row*8+bit to a key code through
-    # the table at 0x202E2986; the table is not kept here). Row 1 bit 2
-    # closes a dialog (EXIT, a guess).
+    # them; the key scanner 0x2007F010 turns row*8+bit into the program's key codes).
+    # Row 1 bit 2 closes a dialog (EXIT, a guess).
     KEY_ROWS = (51, 52)
 
     def send_status(self) -> None:
@@ -335,8 +392,7 @@ class PanelLink:
 
     def status_frame(self) -> bytes:
         """`status` (53 bytes) if set, else all `fill`. Bytes 3-8 and 9-14 are
-        turned into version strings "b3.b4b5-b6b7b8" by 0x201212F4; the
-        firmware checks a version against "3.33-000" (0x2007809C)."""
+        turned into version strings "b3.b4b5-b6b7b8" by 0x201212F4."""
         data = self.status if self.status is not None else bytes([self.fill]) * self.STATUS_LEN
         body = bytearray([0x00])                      # offset 0
         for b in data[:self.STATUS_LEN]:
@@ -361,11 +417,14 @@ class PanelHandshake:
 
     PORT, REQ, ACK = 7, 11, 9
 
-    def __init__(self, ports, panel):
+    def __init__(self, ports, panel, request: tuple | None = None, ready: tuple | None = None):
+        """request, ready: other pins, (port, bit) each (the IC-9700's SUB CPU: P5_5 and P0_5)."""
         self.panel = panel
         self.low = False
         self.frames_at = 0
-        ports.pull_downs[(self.PORT, self.ACK)] = lambda: 0 if self.low else 1
+        if request:
+            self.PORT, self.REQ = request
+        ports.pull_downs[ready or (self.PORT, self.ACK)] = lambda: 0 if self.low else 1
         ports.out_writes.append(self._write)
 
     def listen_ports(self) -> set:
@@ -405,12 +464,26 @@ def eeprom_write_logical(targets: I2cTargets, addr: int, data: bytes) -> None:
         targets._mem(dev)[a] = b
 
 
+EEPROM_BANDS = 0x3FC81          # the program's own copy of the SUB CPU's bytes 0-2 and a zero (0x20098424)
+
+
+def eeprom_match_bands(targets: I2cTargets) -> bool:
+    """An IC-705 settings memory made while PanelLink said 0 0 0 gets its BANDS. Otherwise the program finds that the
+    SUB CPU says something else than its copy and sets the memory channels back, once. True: it was changed. Any
+    other value (a real set's, or a blank memory) stays."""
+    places = [eeprom_physical(EEPROM_BANDS + i) for i in range(4)]
+    if any(targets._mem(dev)[a] for dev, a in places):
+        return False
+    eeprom_write_logical(targets, EEPROM_BANDS, PanelLink.BANDS)
+    return True
+
+
 class SpiFlashPeer:
     """Serial flash on an RSPI channel that answers READ (0x03 + 24-bit
     address) from `image`; other commands read as 0xFF. A transfer ends when
     the RSPI turns SPE off (Rspi.select_end). On the IC-705, RSPI channel 4
-    holds the 2 MiB serial flash image (`--spi4`), a file the user provides
-    (README, section 1)."""
+    holds the 2 MiB part_a image; the image comes from
+    the user's DAT at run time."""
 
     def __init__(self, image: bytes):
         self.image = image
@@ -436,7 +509,7 @@ class SpiFlashPeer:
 
 
 class SubCpuLink:
-    """Peer on SCIF4 (experimental; taken to be the sub CPU, notes item 40).
+    """Peer on SCIF4 (experimental; taken to be the sub CPU).
 
     The main CPU sends frames `FE F1 <command> [data] FD`; the receive side
     (0x20015B68) accepts `FE F1 <command> <data...> FD` and dispatches on the
@@ -479,28 +552,20 @@ def nmea(body: str) -> bytes:
 CRLF = bytes([13, 10])
 
 
-class GpsPeer:
-    """GPS receiver on SCIF2 (experimental; notes items 51 and 54, from the
-    firmware's driver at 0x20122xxx-0x20124xxx).
+class GpsReceiver:
+    """What a GPS receiver says once a second: RMC, GGA, GSA and GSV of a position, a course and a clock that the
+    user of the emulator sets (GpsPeer, ExternalGps)."""
 
-    The firmware sends commands `@NAME args<CR><LF>` (GSTP, GVI, GSOP, GSBA, BSSL,
-    ABPT, ABUP, AEPS, GTIM, PSPM, GNS, GSP/GCD, BUP) and waits up to 5 s for
-    `[NAME] Done<CR><LF>` (for `@GVI` a version line comes first). After GSP or
-    GCD the receiver is running and the model sends RMC (status A) and GGA
-    (quality 1) once a second for a neutral, made-up fix (latitude and
-    longitude 0, a clock counting up from 2026-01-01 00:00:00); GSTP or BUP
-    stops it. Bytes go through Scif.rx_paced (one per interrupt)."""
-
-    VERSION = b"EMU01,0"
     # position (degrees, + = N/E) and the date of second 0 (day, month, two-digit year);
     # class defaults so older snapshots get them too
     lat = 0.0
     lon = 0.0
     fix = True                     # False: RMC status V, GGA quality 0, GSA mode 1 (no position)
     speed_kn = 0.0                 # RMC speed over ground (knots) and course (degrees true): the
-    course = 0.0                   # radio's heading-up compass (notes/ui-style.md 3.8)
+    course = 0.0                   # radio's heading-up compass
     date = (1, 1, 26)
     start_seconds = 0              # seconds of day at second 0
+    seconds = 0                    # since the receiver started
 
     @staticmethod
     def _dm(value: float, deg_digits: int) -> tuple[str, str]:
@@ -509,15 +574,6 @@ class GpsPeer:
         d = int(v)
         m = (v - d) * 60
         return f"{d:0{deg_digits}d}{m:07.4f}", hemi
-
-    def __init__(self, bus, scif, period: int = 32_000_000):
-        self.bus, self.scif, self.period = bus, scif, period
-        self.next_at = period
-        self.seconds = 0
-        self.sent = 0
-        self.seen = 0
-        self.running = False
-        self.commands: list[str] = []
 
     def sentences(self) -> bytes:
         s = self.seconds + self.start_seconds
@@ -542,6 +598,30 @@ class GpsPeer:
             part = ",".join(f"{n:02d},{e:02d},{a:03d},{c:02d}" for n, e, a, c in sats[4 * i:4 * i + 4])
             gsv += nmea(f"GPGSV,2,{i + 1},08,{part}")
         return rmc + gga + gsa + gsv
+
+
+class GpsPeer(GpsReceiver):
+    """GPS receiver on SCIF2 (experimental; from the
+    firmware's driver at 0x20122xxx-0x20124xxx).
+
+    The firmware sends commands `@NAME args<CR><LF>` (GSTP, GVI, GSOP, GSBA, BSSL,
+    ABPT, ABUP, AEPS, GTIM, PSPM, GNS, GSP/GCD, BUP) and waits up to 5 s for
+    `[NAME] Done<CR><LF>` (for `@GVI` a version line comes first). After GSP or
+    GCD the receiver is running and the model sends RMC (status A) and GGA
+    (quality 1) once a second for a neutral, made-up fix (latitude and
+    longitude 0, a clock counting up from 2026-01-01 00:00:00); GSTP or BUP
+    stops it. Bytes go through Scif.rx_paced (one per interrupt)."""
+
+    VERSION = b"EMU01,0"
+
+    def __init__(self, bus, scif, period: int = 32_000_000):
+        self.bus, self.scif, self.period = bus, scif, period
+        self.next_at = period
+        self.seconds = 0
+        self.sent = 0
+        self.seen = 0
+        self.running = False
+        self.commands: list[str] = []
 
     def _out(self, data: bytes) -> None:
         self.scif.paced().extend(data)
@@ -574,30 +654,77 @@ class GpsPeer:
             self.sent += 1
 
 
+NOWHERE = 0xFFFFFFE0             # an address no access reaches: a gate that only time opens
+
+
+class ExternalGps(GpsReceiver):
+    """A receiver on a cable at the radio's data jack (the IC-9700's [DATA], SCIF5): it takes no commands and talks
+    once a second while it is plugged in. It is not, until plug(). The bytes come at Scif.RX_BYTE_TICKS, faster than
+    the 9600 baud of the radio's setting."""
+
+    plugged = False
+    GATE = NOWHERE + 8              # its own: plug() wakes it (Bus.gate_touch)
+
+    def __init__(self, bus, scif, period: int = 32_000_000):
+        self.bus, self.scif, self.period = bus, scif, period
+        self.next_at = 0
+        self.sent = 0
+
+    def plug(self, there: bool = True) -> None:
+        if there and not self.plugged:
+            self.next_at = self.bus.ticks + self.period
+        self.plugged = bool(there)
+        self.bus.gate_touch(self.GATE)       # the C version asks again when it has something to do
+
+    def carry_over(self, old: "ExternalGps") -> None:
+        """The radio was reset, the receiver was not."""
+        for name, value in vars(old).items():
+            if name not in ("bus", "scif", "next_at"):
+                setattr(self, name, value)
+        self.next_at = self.bus.ticks + self.period
+
+    def update(self) -> None:
+        if not self.plugged or self.bus.ticks < self.next_at:
+            return
+        self.next_at += self.period
+        self.seconds += 1
+        if self.bus._get(self.scif.base + 0x08, 2) & 0x10:                    # SCSCR RE
+            self.scif.paced().extend(self.sentences())
+            self.sent += 1
+
+    def c_gates(self, q) -> list:
+        return [(self.update, self.GATE, self.GATE + 4, lambda: self.next_at if self.plugged else q.INF, "")]
+
+
 class DspVersionPeer:
-    """The DSP/FPGA side of RSPI channel 3 and its P7_6 line (notes item 60;
-    protocol decoded from the 1.40 program's code).
+    """The DSP/FPGA side of RSPI channel 3 and its P7_6 line (
+    protocol decoded from the 1.40 program).
 
     Every frame is one 32-bit word, MSB first. The host writes a command only
     while P7_6 is low; to read it sends 80 00 00 00 (when P7_6 is low) and
     waits for P7_6 high (TINT105 = GIC 521) or a timeout, then clocks
     FF FF FF FF and takes the word shifted in; the reply's top nibble is its
     type (0xF = version). `E0 00 00 0X` (X = component << 1 | half) asks for
-    a version: component 0 DSP(P), 1 FPGA, 2 DSP(D); 0x20079A70 wants "3.06",
-    "3.00", "3.00" (part_a's header). During the DSP load (RSPI4) P7_6 high
+    a version: component 0 DSP(P), 1 FPGA, 2 DSP(D); the program compares half 0 of
+    each (0x20079A70 in 1.40) with what it keeps itself (versions_are()). During the DSP load (RSPI4) P7_6 high
     means "keep sending"; the model holds it high until the host's
     end-of-load command 02 00 00 A0. Polls (80 00 00 00) get no answer.
     Guesses: that switch point, the reply delay, and half 1 of each version."""
 
     TINT = 521                 # TINT105 = P7_6 (RZ/A1H manual)
-    VERSIONS = {(0, 0): b"3.06", (0, 1): b"1.20", (1, 0): b"3.00", (1, 1): b"0.10",
-                (2, 0): b"3.00", (2, 1): b"0.00"}
+    VERSIONS: dict | None = None        # {(component, half): b"d.dd"}
     DIGITS = 1                 # the two digits after the version (a guess)
     REPLY_DELAY = 1000         # P0 ticks from a query to P7_6 high (a guess)
     # Experiments: a function () -> 32-bit word (or None) answering polls
-    # (80 00 00 00) with status words; reply types are decoded by 0x20118EC0
-    # (notes/sd-and-audio.md). None = polls get no answer, as before.
+    # (80 00 00 00) with status words; reply types are decoded by 0x20118EC0.
+    # None = polls get no answer, as before.
     poll_reply = None
+
+    def versions_are(self, dsp: str, fpga: str) -> None:
+        """What the program wants of DSP(P), and of the FPGA and DSP(D) (tools/rza1h/program_form.py)."""
+        half_1 = b"0.00"                                 # shown only
+        self.VERSIONS = {(0, 0): dsp.encode("ascii"), (0, 1): half_1, (1, 0): fpga.encode("ascii"), (1, 1): half_1,
+                         (2, 0): fpga.encode("ascii"), (2, 1): half_1}
 
     def __init__(self, bus=None):
         self.bus = bus
@@ -636,6 +763,8 @@ class DspVersionPeer:
                 self.pending.append((word & 0xFFFFFFFF).to_bytes(4, "big"))
                 self.ready_at = (self.bus.ticks if self.bus else 0) + self.REPLY_DELAY
         if f[0] == 0xE0:
+            if self.VERSIONS is None:
+                self.bus.learn_versions()
             v = self.VERSIONS.get(((w >> 1) & 3, w & 1))
             if v:
                 self.pending.append(bytes([0xF0 | self.DIGITS, v[0], v[2], v[3]]))
@@ -648,7 +777,7 @@ class DspVersionPeer:
 
 
 class DvDspPeer:
-    """DV DSP on RSPI channel 0 (notes item 61; decoded from the driver at
+    """DV DSP on RSPI channel 0 (decoded from the driver at
     0x201FF90C-0x202027EC).
     
     Protocol as read from the 1.40 driver at 0x201FF90C-0x20202800:
@@ -662,13 +791,13 @@ class DvDspPeer:
         the 0xFF end byte, then dispatches on the command (0x201FFB28);
       * host command 0x00 (`03 00 00 FF`) is answered here with reply command 0x00,
         20 data bytes, which the driver copies to 0x205D9F4A; 0x20202044 then
-        copies data[8:16] to the version struct +0x37 (the DV DSP version that
-        0x20079A70 compares with "1.41") and data[0:8] to +0x3F.
+        copies data[8:16] to the version struct +0x37 (the DV DSP version, whose
+        first four characters 0x20079A70 compares) and data[0:8] to +0x3F.
     
     The contents of data[0:8] and data[16:20] are guesses."""
 
-    VERSION = b"1.41-000"           # checked part: first 4 chars must be "1.41"
-    OTHER = b"1.41-000"             # data[0:8] -> struct +0x3F (meaning unknown)
+    VERSION: bytes | None = None    # b"d.dd-000"; the program says which (Bus.learn_versions)
+    OTHER = b"9.99-000"             # data[0:8] -> struct +0x3F (meaning unknown; made up)
 
     def __init__(self, bus):
         self.bus = bus
@@ -678,6 +807,8 @@ class DvDspPeer:
         self.log: list[tuple[int, str, bytes]] = []
 
     def version_reply(self) -> bytes:
+        if self.VERSION is None:
+            self.bus.learn_versions()
         data = self.OTHER + self.VERSION + b"\x00\x00\x00\x00"
         body = bytes([0x00]) + data + b"\xff"
         return bytes([len(body)]) + body
@@ -700,6 +831,13 @@ class DvDspPeer:
         self.log.append((self.bus.ticks if self.bus else 0, "host", frame))
         if frame and frame[0] == 0x00:
             r = self.version_reply()
+            self.out += r
+            self.log.append((self.bus.ticks if self.bus else 0, "reply", r))
+        elif frame and frame[0] == 0x01 and len(frame) >= 2:
+            # the transmit state (from the firmware's code): the host's 01 1x (12 start, 11 sending, 10 end) is answered with
+            # reply 0x02 whose first byte's bit0 is the command's bit0 [V: the firmware then builds and
+            # sends its slow-data blocks (0x07) and ends; G: what the bits mean]
+            r = bytes([4, 0x02, frame[1] & 1, 0x00, 0xFF])
             self.out += r
             self.log.append((self.bus.ticks if self.bus else 0, "reply", r))
 
@@ -884,7 +1022,7 @@ class ConfigHandshake:
     low; (2) drives P2_2 high again, waits for P2_3 high; (3) waits for P2_7 high. That
     is the shape of a "reset the chip, it answers, release it, it answers" handshake with
     a DSP or an FPGA that is being configured (which one is not known). Without a peer
-    P2_3 stayed high, state 1 never ended and the 3.0 s time limit ran out. Here the chip answers at once: P2_3 is high when P2_2 is
+    P2_3 stayed high, state 1 never ended and the 3.0 s time limit ran out (measured). Here the chip answers at once: P2_3 is high when P2_2 is
     high (or released) and low while P2_2 is driven low. P2_7 stays high (pulled up)."""
 
     PORT, REQ, ACK = 2, 2, 3

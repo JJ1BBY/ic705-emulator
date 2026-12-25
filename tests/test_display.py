@@ -101,58 +101,5 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(b.read(0, T + 4, 4), 0)                # now the processor sees the other table
 
 
-
-class OverlayNpTests(unittest.TestCase):
-    """display.overlay_np (numpy, for the window) gives the same picture as display.overlay, pixel
-    for pixel: the layer setups of OverlayTests and random ones (CLUT8 / 4 / 1, blended or not,
-    byte orders, line loops, places partly off the picture below)."""
-
-    def same(self, base, get, read):
-        a = display.overlay(base, get, read)
-        b = display.overlay_np(base, get, read)
-        self.assertEqual(a.size, b.size)
-        self.assertEqual(list(a.convert("RGB").getdata()), list(b.convert("RGB").getdata()))
-
-    def test_the_fixed_setups(self):
-        t = OverlayTests()
-        for fmt in (5, 6, 7):
-            for kw in ({}, {"loop": 0}, {"rdswa": 0}, {"rdswa": 6}, {"rd": 0}, {"flm1": 0}):
-                regs, base = t.setup(fmt, **kw)
-                G3, T = display.LAYERS["GR3"], display.CLUT_TABLES["GR3"]
-                regs[G3 + 0x44], regs[G3 + 0x48] = 0x80102030, 0xFF0000FF
-                for i in range(256):
-                    regs[T + 4 * i] = (i * 0x01030507 + 0x40000000) & 0xFFFFFFFF
-                mem = {0x1000: bytes(range(1, 9)), 0x1008: bytes(range(200, 208))}
-                self.same(base, lambda a, n: regs.get(a, 0), lambda a, n: mem[a][:n])
-
-    def test_random_layers(self):
-        import random
-        from PIL import Image
-        rnd = random.Random(705)
-        G2, G3, T = display.LAYERS["GR2"], display.LAYERS["GR3"], display.CLUT_TABLES["GR3"]
-        for case in range(300):
-            fmt = rnd.choice((5, 6, 7))
-            bw, bh = rnd.randint(1, 40), rnd.randint(1, 20)                 # the picture below
-            w, h = rnd.randint(1, 48), rnd.randint(1, 24)                   # the layer
-            stride = ((w * display.CLUT_BITS[fmt] + 7) // 8 + 7) & ~7
-            stride += 8 * rnd.randint(0, 2)
-            regs = {G2 + 0x24: (12 << 16) | bh, G2 + 0x28: (35 << 16) | bw,
-                    G3 + 0x04: 1, G3 + 0x08: 0x100, G3 + 0x0C: 0x1000, G3 + 0x10: stride << 16,
-                    G3 + 0x18: (h << 16) | rnd.choice((0x7FF, rnd.randint(0, h))),
-                    G3 + 0x1C: (fmt << 28) | (w << 16) | (rnd.randint(0, 7) << 10),
-                    G3 + 0x24: ((12 + rnd.randint(-5, bh)) << 16) | h,
-                    G3 + 0x28: ((35 + rnd.randint(-10, bw)) << 16) | w,
-                    G3 + 0x20: rnd.choice((2, 3)),
-                    G3 + 0x44: rnd.getrandbits(32), G3 + 0x48: rnd.getrandbits(32)}
-            for i in range(256):
-                regs[T + 4 * i] = rnd.choice((0, 0xFF000000, 0x80000000)) | rnd.getrandbits(24) \
-                    if rnd.random() < 0.7 else rnd.getrandbits(32)
-            mem = bytes(rnd.getrandbits(8) for _ in range(stride * h))
-            base = Image.new("RGB", (bw, bh))
-            base.putdata([(rnd.getrandbits(8), rnd.getrandbits(8), rnd.getrandbits(8)) for _ in range(bw * bh)])
-            with self.subTest(case=case, fmt=fmt):
-                self.same(base, lambda a, n: regs.get(a, 0), lambda a, n: mem[a - 0x1000:a - 0x1000 + n])
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ typedef void (*rza_notify_fn)(void);                                      /* wri
 
 /* handler 0: call the Python hook; otherwise a C model (RZA_H_*) with `arg` */
 typedef struct { uint32_t addr, width, handler, arg; } rza_hook_row;      /* sorted by addr */
-enum { RZA_H_PY = 0, RZA_H_GIC = 1, RZA_H_OSTM = 2, RZA_H_MTU2 = 3, RZA_H_SCIF = 4, RZA_H_RSPI = 5, RZA_H_PORT = 6, RZA_H_DMAC = 7, RZA_H_ADC = 8, RZA_H_GPU = 9, RZA_H_SYNC = 10 };
+enum { RZA_H_PY = 0, RZA_H_GIC = 1, RZA_H_OSTM = 2, RZA_H_MTU2 = 3, RZA_H_SCIF = 4, RZA_H_RSPI = 5, RZA_H_PORT = 6, RZA_H_DMAC = 7, RZA_H_ADC = 8, RZA_H_GPU = 9, RZA_H_SYNC = 10, RZA_H_PHY = 11 };
 /* C-2.2-15: kind 0..3 = a write of Pn / PSRn / PMn / PMSRn (mask, value as Ports passes them to out_writes),
  * kind 4 = Ports.level(n) (returned); 16..20 = the same, after C did it (IC705_C_PORT_CHECK) */
 typedef uint64_t (*rza_port_fn)(int kind, int n, uint32_t mask, uint32_t value);
@@ -62,6 +62,12 @@ RZA_EXPORT void rza_log_config(rza_bus *b, uint32_t limit, uint32_t already_logg
 RZA_EXPORT uint32_t rza_log_count(rza_bus *b);
 RZA_EXPORT const rza_log_ent *rza_log_ptr(rza_bus *b);
 RZA_EXPORT void rza_seen_add(rza_bus *b, int kind, uint32_t addr, uint32_t size, uint64_t n);
+/* for the slice loop, which repeats the reads of a waiting loop by arithmetic. rza_read_plain: 1 = the
+ * count of an OSTM channel that counts up freely (each read moves the clock on by one tick), 2 = the pins of a port
+ * that is all in C and cannot change by itself before tick `until`, 0 = anything else. rza_read_again: n more reads
+ * of such a register, their values not wanted */
+RZA_EXPORT int rza_read_plain(rza_bus *b, uint32_t addr, uint32_t size, int64_t until);
+RZA_EXPORT void rza_read_again(rza_bus *b, uint32_t addr, uint32_t size, uint64_t n);
 RZA_EXPORT uint32_t rza_seen_count(rza_bus *b);
 /* up to `max` entries: key[i] = addr << 8 | kind << 4 | size, cnt[i] */
 RZA_EXPORT uint32_t rza_seen_export(rza_bus *b, uint64_t *key, uint64_t *cnt, uint32_t max);
@@ -141,6 +147,9 @@ RZA_EXPORT int rza_scif_config(rza_bus *b, int n, const uint32_t *rxi, const uin
 RZA_EXPORT int64_t *rza_sync_ptr(rza_bus *b);
 RZA_EXPORT const uint8_t *rza_sync_cmds(rza_bus *b, uint32_t *n);
 RZA_EXPORT void rza_sync_clear(rza_bus *b);
+/* The PHY behind ETHER's PIR (tools/rza1h/ether.py Phy: the program clocks MDIO by hand all the time), on its read
+ * and write hooks (RZA_H_PHY). int64 ph[48], see rzabus.c PH_*. */
+RZA_EXPORT int64_t *rza_phy_ptr(rza_bus *b);
 typedef int (*rza_peer_fn)(int ch, int byte);
 typedef void (*rza_end_fn)(int ch);
 RZA_EXPORT void rza_fifo_set_callbacks(rza_bus *b, rza_peer_fn peer, rza_end_fn end);
@@ -150,6 +159,10 @@ RZA_EXPORT int64_t *rza_i2c_ptr(rza_bus *b);
 RZA_EXPORT void rza_port_config(rza_bus *b, uint32_t pymask, uint32_t pdmask, int check);
 RZA_EXPORT void rza_port_set_callbacks(rza_bus *b, rza_port_fn port, rza_i2c_fn i2c);
 RZA_EXPORT void rza_i2c_changed(rza_bus *b);
+/* data bytes in lumps: op 4 (n: at most) -> how many put in the read buffer, 5 (n) take the write buffer's,
+ * 6 (n) n of the bytes given by 4 were read */
+RZA_EXPORT void rza_i2c_flush(rza_bus *b);
+RZA_EXPORT uint8_t *rza_i2c_lumps(rza_bus *b, int which, int on);
 RZA_EXPORT void rza_port_set_pd(rza_bus *b, int i, int port, int bit, int vb, int va, int64_t at);
 RZA_EXPORT void rza_port_set_npd(rza_bus *b, int n);
 RZA_EXPORT uint32_t rza_port_peek(rza_bus *b, int n);
@@ -221,5 +234,9 @@ RZA_EXPORT void rza_fifo_update(rza_bus *b);
 RZA_EXPORT void rza_scif_update(rza_bus *b, int i);
 RZA_EXPORT void rza_rspi_update(rza_bus *b, int j);
 RZA_EXPORT void rza_seen_clear(rza_bus *b);
+/* One row of vg.draw_image_argb / vg.draw_image (grey) into RGB565 pixels: pixel gx[i] of dst from pixel col[i]
+ * of src; returns the pixels written (the transparent ones are left) */
+RZA_EXPORT int rza_row_argb(uint8_t *dst, const uint8_t *src, const int32_t *gx, const int32_t *col, int n);
+RZA_EXPORT int rza_row_grey(uint8_t *dst, const uint8_t *src, const int32_t *gx, const int32_t *col, int n);
 RZA_EXPORT void rza_gic_trace_add(rza_bus *b, int64_t ticks, int ev, uint32_t id);   /* also: seeding from a Python list */
 #endif

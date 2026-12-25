@@ -1,4 +1,4 @@
-"""SD host interface channel 0 and an SDHC card (stage H5, notes/sd-and-audio.md).
+"""SD host interface channel 0 and an SDHC card (stage H5).
 
 Host registers from the RZ/A1H manual, section 50 (16-bit registers at
 0xE804E000): SD_CMD +0x00, SD_ARG0/1 +0x04/+0x06, SD_STOP +0x08, SD_SECCNT
@@ -232,11 +232,17 @@ class Sdhi:
         bus.on_write(g(0x00), 2, self._cmd)
         bus.on_write(g(0x1C), 2, lambda v: self._clear(0x1C, v, 0x031D))
         bus.on_write(g(0x1E), 2, lambda v: self._clear(0x1E, v, 0x837F))
-        bus.on_read(g(0x1C), 2, lambda: self.flags[0x1C])
-        bus.on_read(g(0x1E), 2, lambda: self.flags[0x1E])
+        # (SD_INFO1/2 are read from the registers, which _put keeps the same as `flags`: the programs look at them
+        # more than a thousand times a second, and a hook on them went through Python)
         bus.on_write(g(0xE0), 2, self._soft_reset)
         bus.on_read_sized(g(0x30), self._buf_read)
         bus.on_write_sized(g(0x30), self._buf_write)
+
+    def plain_flags(self) -> None:
+        """A snapshot made when reads of SD_INFO1/2 had hooks."""
+        for off, v in self.flags.items():
+            if self.bus.read_hooks.pop(self.base + off, None) is not None:
+                self.bus._put(self.base + off, 2, v)
 
     # ---- card ------------------------------------------------------------------
     def insert(self, card: SdCard) -> None:

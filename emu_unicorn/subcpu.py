@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The IC-705 sub-CPU (STM32L051R8, Cortex-M0+) on Unicorn (notes/sub-cpu-emulator.md).
+"""The IC-705 sub-CPU (STM32L051R8, Cortex-M0+) on Unicorn.
 
 The peripherals are tools/stm32l0/bus.py; this file is the CPU: memory, the MMIO
 hooks, exception entry and return, and sleep (WFI/WFE). Unicorn runs M-profile code
@@ -13,7 +13,7 @@ of our own (`RETURN`) instead of an EXC_RETURN value; reaching it pops the frame
 With emu_unicorn/cfast/subfast.c usable (the default; IC705_SUB_C=0 turns it off) the run loop, the
 exception entry and return and the peripheral models (tools/stm32l0/c/stm32l0.c, seen through
 tools/stm32l0/cbus.CBus) are all in C; the Python code below is then only the books and the
-snapshots, and stays the reference for the C (notes/sub-cpu-in-tools.md 3.8).
+snapshots, and stays the reference for the C.
 """
 
 from __future__ import annotations

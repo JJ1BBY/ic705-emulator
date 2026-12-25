@@ -36,7 +36,7 @@ talks to it with one JSON object per line on stdin/stdout:
     {"cmd": "quit"}
 
 Every reply is {"ok": true, ...} or {"ok": false, "error": "..."}.
-Key names follow the front panel (emu_unicorn/gui.py; notes/emulator.md 69).
+Key names follow the front panel (emu_unicorn/gui.py).
 Nothing here transmits; there is no PTT command (transmit audio is only kept).
 """
 
@@ -47,8 +47,8 @@ import os
 import sys
 from pathlib import Path
 
+from emu_unicorn import radio
 from emu_unicorn.run import UnicornMachine, attach_spi_flash, insert_sd, load_eeprom
-from emu_unicorn.dials import Dials
 from emu_unicorn.gui import frame
 
 P0_HZ = 32_000_000
@@ -56,12 +56,10 @@ LADDER_IDLE = 1023
 KEYS = {"PBT": (0, 0), "MULTI": (0, 1), "RIT": (0, 2), "MENU": (0, 3), "AF": (0, 4), "CALL": (0, 5),
         "VOX": (0, 6), "FUNCTION": (0, 7), "MSCOPE": (1, 0), "QUICK": (1, 1), "EXIT": (1, 2),
         "LOCK": (1, 3), "AUTOTUNE": (1, 4), "SCAN": (1, 5), "MPAD": (1, 6), "XFC": (1, 7)}
-# (0, 5) code 0x03 is CALL/DR and (0, 6) code 0x04 VOX/BK-IN (notes/keys.md, 2026-12-01; the
+# (0, 5) code 0x03 is CALL/DR and (0, 6) code 0x04 VOX/BK-IN (the
 # names were swapped before). VOX/BK-IN can be set to TRANSMIT by the user (SET > 機能設定 >
 # フロントキーカスタマイズ): never press it in an emulator whose EEPROM is not the factory one.
 MIC = {"MIC_UP": 380, "MIC_DOWN": 512, "MIC_A": 200, "MIC_B": 100}
-
-
 
 
 class Service:
@@ -82,7 +80,7 @@ class Service:
             raise RuntimeError(f"emulation stopped: {r['status']} at {r['pc']:#x}")
 
     def cmd_boot(self, a: dict) -> dict:
-        m = UnicornMachine(Path(a["flash"]).read_bytes())
+        m = UnicornMachine(radio.image_of(a["flash"], "ic705"))
         load_eeprom(m, Path(a["eeprom"]).read_bytes())
         attach_spi_flash(m, Path(a["spi4"]).read_bytes())
         for ch in (4, 5, 6):
@@ -125,7 +123,7 @@ class Service:
         return self.cmd_status(a)
 
     def cmd_load(self, a: dict) -> dict:
-        m = UnicornMachine(Path(a["flash"]).read_bytes())
+        m = UnicornMachine(radio.image_of(a["flash"], "ic705"))
         m.load_snapshot(Path(a["snapshot"]))
         attach_spi_flash(m, Path(a["spi4"]).read_bytes())
         if a.get("sd") and m.bus.sdhi.card is None:
@@ -204,10 +202,16 @@ class Service:
         """Turn a dial (MAIN, MULTI, AF or PBT; steps + = up), then after_ms (default 300) of
         emulated time. The quadrature phase is kept per machine."""
         m = self._need()
+        knob = radio.SPECS["ic705"].knobs.get(a["name"])
+        if knob is None:
+            raise RuntimeError(f"unknown dial {a['name']!r} (known: {sorted(radio.SPECS['ic705'].knobs)})")
         d = getattr(self, "_dial", None)
         if d is None or d.m is not m:                     # a new machine: the dials at rest
-            d = self._dial = Dials(m, lambda seconds: self._run_ms(seconds * 1000.0))
-        d.dial(a["name"], int(a["steps"]), float(a.get("after_ms", 300)) / 1000.0)
+            d = self._dial = type("_Dial", (), {})()
+            d.m, d.dial_phase = m, {}
+            d.run_for = lambda seconds: self._run_ms(seconds * 1000.0)
+        knob.turn(d, int(a["steps"]))
+        self._run_ms(float(a.get("after_ms", 300)))
         return {}
 
     def cmd_touch(self, a: dict) -> dict:
@@ -294,7 +298,7 @@ class Service:
         return {"machine": True, "steps": m.steps_done, "ticks": m.bus.ticks,
                 "emulated_s": m.bus.ticks / P0_HZ,
                 "side": m.uc.mem_read(0x2038089D, 1)[0],
-                "warnings": bytes(m.uc.mem_read(0x20392F14, 4)).hex(),   # start-up warning flags (notes item 62)
+                "warnings": bytes(m.uc.mem_read(0x20392F14, 4)).hex(),   # start-up warning flags
                 "display": frame(m) is not None,
                 "subcpu": type(m.bus.panel).__name__ == "SubCpuLink",
                 "flash_reads_while_manual": len(m.flash_reads_while_manual)}

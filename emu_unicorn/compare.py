@@ -24,13 +24,13 @@ the regular tests; the regular comparison runs from a snapshot.
 Usage (venv Python, from the repository root):
 
     # regular comparison: the Python version (the oracle) against the C version (the default)
-    .venv/Scripts/python -m emu_unicorn.compare run --impl py         --snap work/snap_main_now.bin --insns 100000000 --every 10000000         --out work/comp_py.json
-    .venv/Scripts/python -m emu_unicorn.compare run --impl c         --snap work/snap_main_now.bin --insns 100000000 --every 10000000         --out work/comp_c.json
+    .venv/Scripts/python -m emu_unicorn.compare run --impl py --flash work/705J140.flash.bin --snap work/snap_main_now.bin --insns 100000000 --every 10000000         --out work/comp_py.json
+    .venv/Scripts/python -m emu_unicorn.compare run --impl c --flash work/705J140.flash.bin --snap work/snap_main_now.bin --insns 100000000 --every 10000000         --out work/comp_c.json
     .venv/Scripts/python -m emu_unicorn.compare diff work/comp_py.json work/comp_c.json
     # (diff refuses two dumps of the same version unless --allow-same)
 
     # from power-on (slow; separate from the regular tests): the same with --boot
-    .venv/Scripts/python -m emu_unicorn.compare run --boot --impl py         --eeprom work/eeprom_after_init.bin --spi4 work/705J140/part_a.img         --insns 500000000 --every 100000000 --out work/comp_boot_py.json
+    .venv/Scripts/python -m emu_unicorn.compare run --boot --impl py --flash work/705J140.flash.bin --eeprom work/eeprom_after_init.bin --spi4 work/705J140/part_a.img         --insns 500000000 --every 100000000 --out work/comp_boot_py.json
 """
 from __future__ import annotations
 
@@ -41,15 +41,17 @@ _os.environ.setdefault("IC705_KEEP_DMA", "1")   # and hashes m.bus.dmac.transfer
 import argparse
 import collections
 import hashlib
+import io
 import json
 import sys
 import time
+import types
 from pathlib import Path
 
 import dill
 from unicorn import arm_const as A
 
-from emu_unicorn.run import (UnicornMachine, attach_spi_flash, load_eeprom)
+from emu_unicorn import radio
 from tools.rza1h import display
 from tools.rza1h.machine import MODEL_VERSION, RAM_BASE, RAM_SIZE
 
@@ -57,7 +59,7 @@ from tools.rza1h.machine import MODEL_VERSION, RAM_BASE, RAM_SIZE
 # append-only debug logs, or emulator-side state rather than data state.
 # Logs are recorded as per-cut deltas in the interrupt record instead.
 WIRED = {
-    "bus", "peer", "select_end", "on_mode",
+    "bus", "peer", "select_end", "on_mode", "_cb",
     "out_writes", "pull_downs", "listeners",
     "read_hooks", "write_hooks",
     "trace",    # Gic: append-only raise/ack/eoi log
@@ -72,12 +74,10 @@ REGS += [("sp", "UC_ARM_REG_R13"), ("lr", "UC_ARM_REG_LR"),
 SINGLE_MODELS = ["gic", "spibsc", "adc", "mtu2", "ports", "dmac", "panel",
                  "panel_hs", "i2c_bus0", "i2c1", "riic0", "riic1", "ssif",
                  "sdhi", "vdc5", "gpu", "gps", "subcpu", "dspver", "dvdsp",
-                 "touch"]
-LIST_MODELS = [("ostm", 2), ("scif", 5), ("rspi", 5)]
+                 "touch", "front", "sync_rx", "wdt", "ether"]
+LIST_MODELS = ["ostm", "scif", "rspi"]
+DICT_MODELS = ["riic", "civ"]
 PEER_RSPI = {0: "dvdsp", 3: "dspver", 4: "spiflash"}
-
-LADDER_IDLE = 1023              # A/D channels 4-6 idle: no key pressed
-POWER_RELEASE = 600_000_000    # POWER (P3_9) held low at reset, let go here
 
 
 def _sha(b: bytes) -> str:
@@ -119,6 +119,25 @@ def _peer(rspi):
     return p.__self__ if p is not None and hasattr(p, "__self__") else None
 
 
+class _Pickler(dill.Pickler):
+    """dill, but where a function stands in its source (file, line numbers) is not state: the small functions the
+    board wires in are saved whole, and an edit further up the file changed the hash (2026-12-25)."""
+    dispatch = dict(dill.Pickler.dispatch)
+
+    def _code(self, code):
+        plain = code.replace(co_filename="", co_firstlineno=1, co_linetable=b"")
+        self.__dict__.setdefault("_plain", []).append(plain)            # keep it: the memo goes by id()
+        dill.Pickler.dispatch[types.CodeType](self, plain)
+
+    dispatch[types.CodeType] = _code
+
+
+def _dumps(obj) -> bytes:
+    f = io.BytesIO()
+    _Pickler(f).dump(obj)
+    return f.getvalue()
+
+
 def _bus_hash(m) -> str:
     """sha256 of the whole Bus (every model, FIFO, deadline, DMA, EEPROM,
     ports, the part_a SPI image) with the emulator-side attributes and the
@@ -146,7 +165,7 @@ def _bus_hash(m) -> str:
         g.acks = collections.Counter(dict(sorted(g.acks.items())))
     caches = {k: b.mtu2.__dict__.pop(k) for k in ("_due", "_pend") if k in b.mtu2.__dict__}
     try:
-        return _sha(dill.dumps(b))
+        return _sha(_dumps(b))
     finally:
         b.mtu2.__dict__.update(caches)
         if gsaved is None:
@@ -161,11 +180,14 @@ def _models(m) -> dict[str, str]:
     bus = m.bus
     out: dict[str, str] = {}
     for name in SINGLE_MODELS:
-        out[name] = _model_hash(getattr(bus, name))
-    for name, n in LIST_MODELS:
-        models = getattr(bus, name)
-        for i in range(n):
-            out[f"{name}{i}"] = _model_hash(models[i])
+        if hasattr(bus, name):                 # each radio's bus has its own partners
+            out[name] = _model_hash(getattr(bus, name))
+    for name in LIST_MODELS:
+        for i, o in enumerate(getattr(bus, name)):
+            out[f"{name}{i}"] = _model_hash(o)
+    for name in DICT_MODELS:
+        for i, o in getattr(bus, name, {}).items():
+            out[f"{name}{i}"] = _model_hash(o)
     for i in sorted(PEER_RSPI):
         p = _peer(bus.rspi[i])
         if p is not None:
@@ -205,23 +227,32 @@ def _access(m) -> dict:
             "log": _sha(repr([(a.pc, a.kind, a.addr, a.size, a.value) for a in b.log]).encode())}
 
 
-def capture(m, exc_base: int, trace_base: int) -> dict:
-    """One cut: registers, RAM hash, interrupt record (deltas since
-    `exc_base` / `trace_base` plus totals), screen hashes, peripheral
-    state hashes."""
+def _forget(m) -> None:
+    """Empty the machine's records of exceptions, GIC events and sent audio. They are in the cut already;
+    kept, they were pickled again at every cut (up to a million entries: 5-20 s a cut)."""
+    m.exceptions.clear()
+    m._empty_gic_trace()
+    sinks = m.bus.ssif.sinks
+    for ch in list(sinks):
+        sinks[ch] = []
+
+
+def capture(m, exc_base: int = 0, trace_base: int = 0) -> dict:
+    """One cut: registers, RAM hash, interrupt record (what is new since the last cut: its hash and the first
+    few; exc_base / trace_base: how many came before), screen hashes, peripheral state hashes."""
+    exc = [[pc, intno, cpsr] for pc, intno, cpsr in m.exceptions]
+    trace = [[ticks, ev, irq] for ticks, ev, irq in m.bus.gic.trace]
     b = m.bus
     gic = b.gic
-    return {
+    cut = {
         "insns": m.steps_done,
         "ticks": b.ticks,
         "regs": _regs(m),
         "ram": _sha(m.uc.mem_read(RAM_BASE, RAM_SIZE)),
-        "exc": [[pc, intno, cpsr] for pc, intno, cpsr
-                in m.exceptions[exc_base:]],
-        "exc_total": len(m.exceptions),
-        "gic_new": [[ticks, ev, irq] for ticks, ev, irq
-                    in gic.trace[trace_base:]],
-        "gic_total": len(gic.trace),
+        "exc": exc[:20], "exc_sha": _sha(repr(exc).encode()),
+        "exc_total": exc_base + len(exc),
+        "gic_new": trace[:20], "gic_sha": _sha(repr(trace).encode()),
+        "gic_total": trace_base + len(trace),
         "gic_state": {
             "pending": sorted(gic.pending),
             "active": list(gic.active),
@@ -234,41 +265,48 @@ def capture(m, exc_base: int, trace_base: int) -> dict:
         "chain": format(m.chain_h, "016x"),
         "access": _access(m),
     }
+    _forget(m)
+    return cut
 
 
 def run_dump(args) -> dict:
     t0 = time.time()
-    m = _build(args)
+    r = _build(args)
+    m = r.m
+    acts = ACTIONS[getattr(args, "actions", None) or "none"](r)
     impl = "c" if m._cs is not None else "py"
     want = getattr(args, "impl", None)
     if want and want != impl:
         raise SystemExit(f"--impl {want} asked for, but the machine is the {impl} version")
     m.chain_on = True       # per-slice chain hash (C-2.2)
-    cuts = [capture(m, len(m.exceptions), len(m.bus.gic.trace))]
+    _forget(m)                                 # a snapshot's own history
+    bus = m.bus
+    for t in [getattr(bus, "i2c_bus0", None)] + [x.targets for x in getattr(bus, "riic", {}).values()]:
+        if t is not None:
+            t.log.clear()
+    cuts = [capture(m)]
     done = 0
-    prev_exc = len(m.exceptions)
-    prev_trace = len(m.bus.gic.trace)
     while done < args.insns:
         n = min(args.every, args.insns - done)
-        r = m.run(n)
-        if r["status"] != "step limit":
-            raise SystemExit(f"STOPPED: {r['status']} at pc 0x{r['pc']:08x}")
+        next(acts, None)
+        res = r.run(n)
+        if res["status"] != "step limit":
+            raise SystemExit(f"STOPPED: {res['status']} at pc 0x{res['pc']:08x}")
         done += n
-        cuts.append(capture(m, prev_exc, prev_trace))
-        prev_exc = len(m.exceptions)
-        prev_trace = len(m.bus.gic.trace)
+        cuts.append(capture(m, cuts[-1]["exc_total"], cuts[-1]["gic_total"]))
     return {
-        "oracle": "ic705-cleanroom C-2.2",
+        "oracle": "ic705-cleanroom 2026-12-25",
         "model_version": MODEL_VERSION,
         "impl": impl,           # not compared by diff: it is what the two dumps differ in
+        "radio": r.name,
+        "actions": getattr(args, "actions", None) or "none",
         "mode": "snap" if args.snap else "boot",
         "insns": done,
         "every": args.every,
         "start_insns": m.steps_done - done,
         "wall_seconds": round(time.time() - t0, 1),
         "inputs": {
-            "flash": _file_sha(Path(args.flash) if args.flash
-                                else "work/705J140.flash.bin"),
+            "flash": _file_sha(Path(args.flash)),
             "snap": _file_sha(Path(args.snap)) if args.snap else None,
             "eeprom": _file_sha(Path(args.eeprom)) if args.eeprom else None,
             "part_a": _file_sha(Path(args.spi4)) if args.spi4 else None,
@@ -277,32 +315,59 @@ def run_dump(args) -> dict:
     }
 
 
-def _build(args) -> UnicornMachine:
-    flash = Path(args.flash) if args.flash else Path("work/705J140.flash.bin")
+def _build(args) -> radio.Radio:
+    """The machine of the flash image's radio, from the snapshot or at power-on with POWER pressed."""
     # C-2.2-7: the C version is the default; --impl picks one explicitly (py = the oracle)
     c = {"py": False, "c": True}.get(getattr(args, "impl", None))
-    m = UnicornMachine(flash.read_bytes(), c=c)
     if args.snap:
-        m.load_snapshot(Path(args.snap))
-        return m
-    # power-on, exactly as bootcheck.py does it
-    load_eeprom(m, Path(args.eeprom).read_bytes())
-    attach_spi_flash(m, Path(args.spi4).read_bytes())
-    for ch in (4, 5, 6):
-        m.bus.adc.values[ch] = LADDER_IDLE
-    # POWER (P3_9) is held low at reset (machine.py); release it at 600 M.
-    if m.steps_done < POWER_RELEASE:
-        r = m.run(POWER_RELEASE - m.steps_done)
-        if r["status"] != "step limit":
-            raise SystemExit(f"STOPPED: {r['status']} at pc 0x{r['pc']:08x}")
-    m.bus.ports.inputs[3] |= 1 << 9
-    return m
+        return radio.open(args.flash, snapshot=args.snap, c=c)
+    extra = {"spi4": args.spi4} if args.spi4 else {}
+    r = radio.open(args.flash, eeprom=args.eeprom, extra=extra, c=c)
+    r.power_on()
+    return r
+
+
+# What the user does during a run: a generator, one step before every cut.
+def _none(r):
+    yield from ()
+
+
+def _panel(r):
+    """MENU and EXIT, the main dial, a touch, each pressed for one cut."""
+    for key in ("MENU", "EXIT"):
+        yield
+        r.key(key, True)
+        yield
+        r.key(key, False)
+        yield
+    r.turn("MAIN", 7)
+    yield
+    r.touch(98, 16, True)
+    yield
+    r.touch(98, 16, False)
+
+
+def _power(r):
+    """POWER held 1.5 s (off), then 10 s later 0.3 s (on): a radio whose model switches off."""
+    def until(seconds):
+        end = r.ticks + int(seconds * radio.P0_HZ)
+        while r.ticks < end:
+            yield
+    yield
+    for hold, wait in ((1.5, 10.0), (0.3, 1e9)):
+        r.power(True)
+        yield from until(hold)
+        r.power(False)
+        yield from until(wait)
+
+
+ACTIONS = {"none": _none, "panel": _panel, "power": _power}
 
 
 def diff_dumps(a: dict, b: dict) -> int:
     """Compare two dumps. Prints differences; returns 0 if identical,
     1 otherwise."""
-    for key in ("oracle", "model_version", "mode", "insns", "every",
+    for key in ("oracle", "model_version", "radio", "actions", "mode", "insns", "every",
                 "start_insns", "inputs"):
         if a.get(key) != b.get(key):
             print(f"DIFF header.{key}: {a.get(key)!r} != {b.get(key)!r}")
@@ -345,10 +410,11 @@ def main(argv=None) -> int:
     src.add_argument("--snap", help="snapshot file (regular comparison)")
     src.add_argument("--boot", action="store_true",
                      help="run from power-on (slow; separate)")
-    pr.add_argument("--flash", help="flash image (default "
-                                    "work/705J140.flash.bin)")
+    pr.add_argument("--flash", required=True, help="flash image; the radio is told from it")
     pr.add_argument("--eeprom", help="EEPROM image (with --boot)")
-    pr.add_argument("--spi4", help="RSPI4 part_a image (with --boot)")
+    pr.add_argument("--spi4", help="RSPI4 part_a image (with --boot, the IC-705)")
+    pr.add_argument("--actions", choices=sorted(ACTIONS), default="none",
+                    help="what the user does during the run (default: nothing)")
     pr.add_argument("--insns", type=int, default=100_000_000,
                     help="instructions to run (default 100 M)")
     pr.add_argument("--every", type=int, default=10_000_000,
@@ -372,8 +438,8 @@ def main(argv=None) -> int:
 
 
 def _cmd_run(args) -> int:
-    if args.boot and not (args.eeprom and args.spi4):
-        raise SystemExit("--boot needs --eeprom and --spi4")
+    if args.boot and not args.eeprom:
+        raise SystemExit("--boot needs --eeprom")
     dump = run_dump(args)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w") as f:

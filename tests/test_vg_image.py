@@ -2,6 +2,7 @@
 POSITION compass from 90 degrees: matrix 0, -1, tx; -1, 0, ty) are drawn, the plain case writes the same pixels
 as before, and an image list is drawn by the following FIFO command 0xD8000000 into the destination the FIFO
 set after the kick (0x0010 / 0x0014 / 0x0018), not into the last rectangle operation's surface."""
+import random
 import struct
 import unittest
 
@@ -230,6 +231,45 @@ class PathDestination(unittest.TestCase):
         b.write(0, g.BASE + 0x2000, 4, 7)
         b.write(0, g.BASE + g.FIFO, 4, 0xD8000000)
         self.assertEqual(struct.unpack_from("<H", mem, OLD - 0x20000000 + 64 * 3 + 2 * 3)[0], 0xFFFF)
+
+
+def c_library():
+    from tools.rza1h import rzabus
+    try:
+        return rzabus.load()
+    except (OSError, AttributeError):
+        return None
+
+
+@unittest.skipUnless(c_library(), "rzabus.dll is not built (.venv/Scripts/python -m tools.rza1h.rzabus)")
+class RowsInC(unittest.TestCase):
+    """Whole rows in C (rza_row_argb, rza_row_grey) draw the same pixels as the Python loops."""
+
+    def test_same_pixels(self):
+        rng, lib, drawn = random.Random(1), c_library(), 0
+        for case in range(300):
+            w, h, bpp = rng.randrange(1, 20), rng.randrange(1, 12), rng.choice((1, 4))
+            alpha = rng.choice(((0, 255), range(256)))
+            rows = [b"".join(bytes([rng.randrange(256) for _ in range(bpp - 1)] + [rng.choice(alpha)]) for _ in range(w))
+                    for _ in range(h)]
+            regs = matrix_regs(rng.choice((1, 1, -1, 3.5, 40)), 0, rng.uniform(-6, 34),
+                               0, rng.choice((1, -1, -1, 2.25, -103)), rng.uniform(-6, 30))
+            surfaces = []
+            first = rng.randbytes(32 * 24 * 2)
+            up = rng.randrange(2)                            # bottom up: the rows go down in memory
+            for use in (None, lib):
+                s = Surface(32, 24)
+                s.mem[:] = first
+                read = lambda a, n, s=s: bytes(s.mem[a - s.base:a - s.base + n])
+                base, stride = (s.base + 23 * 64, (-64) & 0xFFFFFFFF) if up else (s.base, 64)
+                if bpp == 4:
+                    n = vg.draw_image_argb(rows, regs, base, stride, read, s.write, 32, 24, lib=use)
+                else:
+                    n = vg.draw_image(rows, regs, base, stride, s.write, 32, 24, read=read, lib=use)
+                surfaces.append((n, s.mem))
+            self.assertEqual(surfaces[0], surfaces[1], f"case {case}")
+            drawn += surfaces[0][0]
+        self.assertGreater(drawn, 5000)
 
 
 if __name__ == "__main__":

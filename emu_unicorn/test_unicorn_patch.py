@@ -16,6 +16,8 @@ from pathlib import Path
 import unicorn
 from unicorn import arm_const as A
 
+from emu_unicorn import shared_work
+
 ROOT = Path(__file__).resolve().parents[1]
 CODE, DATA = 0x10000000, 0x20000000
 FUNC = DATA + 0x100
@@ -158,32 +160,24 @@ class Selection(unittest.TestCase):
         e.update(env)
         return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=e, capture_output=True, text=True)
 
-    def test_missing_patched_falls_back_with_one_line(self):
+    def test_missing_patched_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
-            r = self.run_py({"IC705_UNICORN_DIR": d})
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stdout.split()[-1], "pip")
-            lines = [x for x in r.stderr.splitlines() if x.strip()]
-            self.assertEqual(len(lines), 1, r.stderr)
-            self.assertIn("PyPI", lines[0])
+            for env in ({}, {"IC705_UNICORN": "patched"}):
+                r = self.run_py({"IC705_UNICORN_DIR": d, **env})
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("no patched Unicorn", r.stderr)
+                self.assertIn("IC705_UNICORN=pip", r.stderr)          # how to ask for the other one
 
     def test_pip_is_silent(self):
         r = self.run_py({"IC705_UNICORN": "pip"})
         self.assertEqual((r.returncode, r.stdout.split()[-1], r.stderr.strip()), (0, "pip", ""), r.stderr)
-
-    def test_patched_required_but_missing(self):
-        with tempfile.TemporaryDirectory() as d:
-            r = self.run_py({"IC705_UNICORN": "patched", "IC705_UNICORN_DIR": d})
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("IC705_UNICORN=patched", r.stderr)
 
     def test_bad_value(self):
         r = self.run_py({"IC705_UNICORN": "other"})
         self.assertNotEqual(r.returncode, 0)
 
     def test_patched_when_built(self):
-        dll = ROOT / "work" / "unicorn" / "patched" / "unicorn.dll"
-        if not dll.exists():
+        if not any((d / "unicorn.dll").exists() for d in shared_work.places("unicorn/patched")):
             self.skipTest("work/unicorn/patched/unicorn.dll is not built")
         r = self.run_py({})
         self.assertEqual((r.returncode, r.stdout.split()[-1], r.stderr.strip()), (0, "patched", ""), r.stderr)

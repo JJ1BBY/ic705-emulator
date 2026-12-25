@@ -1,4 +1,4 @@
-/* The STM32L051 peripheral models in C: tools/stm32l0/bus.py line by line (see stm32l0.h). */
+/* The STM32L051 peripheral models in C: tools/stm32l0/bus.py line by line (see stm32l0.h). MIT. */
 #include "stm32l0.h"
 #include <math.h>
 #include <stdlib.h>

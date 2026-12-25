@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OWN = ("emu_unicorn", "tools", "tests")
-SKIP = {".venv", "work", "firmware", ".git", "__pycache__"}
+SKIP = {".venv", "work", "firmware", ".git", "__pycache__", ".claude", "third_party"}   # .claude: other worktrees
 
 
 def py_files():

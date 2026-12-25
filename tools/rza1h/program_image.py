@@ -3,8 +3,7 @@
 The main flash image (16 MiB, the CPU's view of the main SPI flash at 0x18000000) holds the program as
 an LZSS stream at offset 0x10000: two little-endian words (the stream's stored length, rounded up to 4
 bytes, and the program's size), then the stream. The firmware decompresses it into RAM at start-up;
-the emulator does the same here when it needs the program's bytes before the firmware runs
-(`emu_unicorn.run.format_eeprom`).
+the emulator does the same here when it needs the program's bytes before the firmware runs.
 
 LZSS (as the firmware decodes it):
   * 4096-byte ring buffer, initially all 0x00, write position starts at 0xFEE

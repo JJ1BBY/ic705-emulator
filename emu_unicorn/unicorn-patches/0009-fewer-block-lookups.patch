@@ -1,0 +1,444 @@
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index c04d78b..b843c4a 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -386,6 +386,15 @@ struct uc_struct {
+     // count_shorts: short blocks run. Translation: count_op_total / count_op_b, the placeholders of the
+     // block's instruction count and of its instructions outside IT blocks (count_nonit), filled in by gen_tb_end.
+     void *count_tb;
++    // IC-705 patch 0009: the jumps patched from a block to a block of another page (block | jump number); all are
++    // taken back when the TLB is flushed (uc_page_links_drop)
++    uintptr_t *page_links;
++    size_t page_links_n, page_links_max;
++    // IC-705 patch 0009: the blocks at the exit address (uc_emu_start's until) are invalidated at the end of
++    // every uc_emu_start (cpus.c). Not again when the address is the one done last (exit_clean) and no block
++    // was translated up to an exit address since (exit_seen): there is nothing to invalidate.
++    bool exit_seen;
++    uint64_t exit_clean;
+     int count_short;
+     uint64_t count_lost;
+     uint64_t count_shorts;
+@@ -485,7 +494,11 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
+     if (uc->use_exits) {
+         return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+     } else {
+-        return uc->exits[uc->nested_level - 1] == addr;
++        if (uc->exits[uc->nested_level - 1] == addr) {
++            uc->exit_seen = true;   // IC-705 patch 0009
++            return 1;
++        }
++        return 0;
+     }
+ }
+ 
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 9817d1c..e8c785d 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -224,7 +224,11 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     }
+     /* Atomically claim the jump destination slot only if it was NULL */
+ #ifdef _MSC_VER
+-    old = atomic_cmpxchg((long *)&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
++    // IC-705 patch 0009: all 64 bits (the cast to long * kept 32 of the pointer; one thread runs the blocks)
++    old = tb->jmp_dest[n];
++    if (!old) {
++        tb->jmp_dest[n] = (uintptr_t)tb_next;
++    }
+ #else
+     old = atomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
+ #endif
+@@ -283,9 +287,13 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
+     /* We don't take care of direct jumps when address mapping changes in
+      * system emulation. So it's not safe to make a direct jump to a TB
+      * spanning two pages because the mapping for the second page can change.
++     * IC-705 patch 0009: a jump to another page, or to a block on two pages, is noted and taken back
++     * when the TLB is flushed (uc_page_links_drop): the mapping cannot change without that.
+      */
+-    if (tb->page_addr[1] != -1) {
+-        last_tb = NULL;
++    if (last_tb && (tb->page_addr[1] != -1 || ((last_tb->pc ^ tb->pc) & TARGET_PAGE_MASK))) {
++        if (last_tb->jmp_dest[tb_exit] || !uc_page_link_add(uc, last_tb, tb_exit)) {
++            last_tb = NULL;
++        }
+     }
+     /* See if we can patch the calling TB. */
+     if (last_tb) {
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 050a756..73bd1d2 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -301,6 +301,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     }
+ 
+     cpu_tb_jmp_cache_clear(cpu);
++    uc_page_links_drop(cpu->uc);    // IC-705 patch 0009
+ 
+     if (to_clean == ALL_MMUIDX_BITS) {
+         env_tlb(env)->c.full_flush_count = env_tlb(env)->c.full_flush_count + 1;
+@@ -435,6 +436,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+     }
+ 
+     tb_flush_jmp_cache(cpu, addr);
++    uc_page_links_drop(cpu->uc);    // IC-705 patch 0009
+ }
+ 
+ /**
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 9b310f5..7bd316e 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -145,7 +145,8 @@ uint64_t HELPER(ctpop_i64)(uint64_t arg)
+     return ctpop64(arg);
+ }
+ 
+-void *HELPER(lookup_tb_ptr)(CPUArchState *env)
++/* IC-705 patch 0009: not in the jump cache: the way of before */
++static QEMU_NOINLINE void *lookup_tb_ptr_slow(CPUArchState *env)
+ {
+     CPUState *cpu = env_cpu(env);
+     TranslationBlock *tb;
+@@ -160,6 +161,39 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     return tb->tc.ptr;
+ }
+ 
++/* IC-705 patch 0009: tb_lookup__cpu_state's test of an entry of the jump cache */
++static inline bool jmp_cache_hit(CPUState *cpu, TranslationBlock *tb, target_ulong pc, target_ulong cs_base,
++                                 uint32_t flags, uint32_t cf)
++{
++    return tb && tb->pc == pc && tb->cs_base == cs_base && tb->flags == flags &&
++           tb->trace_vcpu_dstate == *cpu->trace_dstate && (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf;
++}
++
++/* IC-705 patch 0009: a small function for the usual case: one of the two entries of the address
++ * (tb_jmp_cache_hash_func) has the block. Else the first entry's block moves to the second and
++ * lookup_tb_ptr_slow fills the first. */
++void *HELPER(lookup_tb_ptr)(CPUArchState *env)
++{
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb, *tb2, **e;
++    target_ulong cs_base, pc;
++    uint32_t flags, cf = (curr_cflags() & ~CF_CLUSTER_MASK) | ((uint32_t)cpu->cluster_index << CF_CLUSTER_SHIFT);
++
++    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
++    e = &cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)];
++    tb = e[0];
++    if (likely(jmp_cache_hit(cpu, tb, pc, cs_base, flags, cf))) {
++        return tb->tc.ptr;
++    }
++    tb2 = e[1];
++    e[1] = tb;
++    if (likely(jmp_cache_hit(cpu, tb2, pc, cs_base, flags, cf))) {
++        e[0] = tb2;
++        return tb2->tc.ptr;
++    }
++    return lookup_tb_ptr_slow(env);
++}
++
+ void HELPER(exit_atomic)(CPUArchState *env)
+ {
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index cce74eb..0874754 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1425,6 +1425,7 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+ #else
+     cpu_tb_jmp_cache_clear(cpu);
+ #endif
++    cpu->uc->page_links_n = 0;      // IC-705 patch 0009: the blocks are gone
+ 
+     qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+     page_flush_tb(cpu->uc);
+@@ -1476,7 +1477,11 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     int n;
+ 
+     /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
++#ifdef _MSC_VER
++    ptr = (orig->jmp_dest[n_orig] |= 1);    // IC-705 patch 0009: all 64 bits
++#else
+     ptr = atomic_or_fetch(&orig->jmp_dest[n_orig], 1);
++#endif
+     dest = (TranslationBlock *)(ptr & ~1);
+     if (dest == NULL) {
+         return;
+@@ -1525,7 +1530,7 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         tb_reset_jump(tb, n);
+ #ifdef _MSC_VER
+-        atomic_and((long *)&tb->jmp_dest[n], (uintptr_t)NULL | 1);
++        tb->jmp_dest[n] &= (uintptr_t)NULL | 1;     // IC-705 patch 0009: all 64 bits
+ #else
+         atomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+ #endif
+@@ -1534,6 +1539,57 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+     dest->jmp_list_head = (uintptr_t)NULL;
+ }
+ 
++/* IC-705 patch 0009: jumps from a block to a block of another page. QEMU looks such a block up every time
++ * (helper_lookup_tb_ptr), because the mapping of the other page can change. It cannot without a TLB flush, and
++ * the jump cache that the lookup reads is valid until the same flush: so these jumps are patched like those
++ * inside a page, noted here, and taken back at a flush. */
++bool uc_page_link_add(struct uc_struct *uc, TranslationBlock *tb, int n)
++{
++    if (uc->page_links_n == uc->page_links_max) {
++        size_t max = uc->page_links_max ? uc->page_links_max * 2 : 4096;
++        uintptr_t *p;
++
++        if (max > (1u << 22)) {     // blocks invalidated and linked again without end: start anew
++            uc_page_links_drop(uc);
++        } else {
++            p = g_realloc(uc->page_links, max * sizeof(*p));
++            if (!p) {
++                return false;
++            }
++            uc->page_links = p;
++            uc->page_links_max = max;
++        }
++    }
++    uc->page_links[uc->page_links_n++] = (uintptr_t)tb | n;
++    return true;
++}
++
++void uc_page_links_drop(struct uc_struct *uc)
++{
++    size_t i, k = uc->page_links_n;
++    bool locked;
++
++    if (!k) {
++        return;
++    }
++    locked = tb_exec_is_locked(uc);
++    tb_exec_unlock(uc);
++    for (i = 0; i < k; i++) {
++        TranslationBlock *tb = (TranslationBlock *)(uc->page_links[i] & ~(uintptr_t)3);
++        int n = uc->page_links[i] & 3;
++
++        // nothing to take back: the other block was invalidated (0) or this one (bit 0)
++        if (tb->jmp_dest[n] == 0 || (tb->jmp_dest[n] & 1)) {
++            continue;
++        }
++        tb_remove_from_jmp_list(tb, n);
++        tb_reset_jump(tb, n);
++        tb->jmp_dest[n] = 0;        // it may be linked again
++    }
++    uc->page_links_n = 0;
++    tb_exec_change(uc, locked);
++}
++
+ /*
+  * In user-mode, call with mmap_lock held.
+  * In !user-mode, if @rm_from_page_list is set, call with the TB's pages'
+@@ -1579,6 +1635,9 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
+ 
+     /* remove the TB from the hash list */
+     h = tb_jmp_cache_hash_func(uc, tb->pc);
++    if (cpu->tb_jmp_cache[h ^ 1] == tb) {       // IC-705 patch 0009: the second entry
++        cpu->tb_jmp_cache[h ^ 1] = NULL;
++    }
+     if (cpu->tb_jmp_cache[h] == tb) {
+         cpu->tb_jmp_cache[h] = NULL;
+     }
+@@ -2199,25 +2258,11 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+     cpu_loop_exit_noexc(cpu);
+ }
+ 
+-static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)
+-{
+-    unsigned int i, i0 = tb_jmp_cache_hash_page(cpu->uc, page_addr);
+-
+-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+-        cpu->tb_jmp_cache[i0 + i] = NULL;
+-    }
+-}
+-
+ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr)
+ {
+-#ifdef TARGET_ARM
+-    struct uc_struct *uc = cpu->uc;
+-#endif
+-
+     /* Discard jump cache entries for any tb which might potentially
+-       overlap the flushed page.  */
+-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+-    tb_jmp_cache_clear_page(cpu, addr);
++       overlap the flushed page.  IC-705 patch 0009: all of them (tb_jmp_cache_hash_func) */
++    cpu_tb_jmp_cache_clear(cpu);
+ }
+ 
+ /* This is a wrapper for common code that can not use CONFIG_SOFTMMU */
+diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
+index 5c11015..4ac2092 100644
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -82,8 +82,9 @@ typedef uint64_t target_ulong;
+ #define CPU_TLB_ENTRY_BITS 6
+ #endif
+ 
+-#define CPU_TLB_DYN_MIN_BITS 6
+-#define CPU_TLB_DYN_DEFAULT_BITS 8
++#define CPU_TLB_DYN_MIN_BITS 10     /* IC-705 patch 0009: 6 and 8 in QEMU; a TLB grows only when it is
++                                       * flushed, and the firmware almost never flushes it */
++#define CPU_TLB_DYN_DEFAULT_BITS 10
+ 
+ # if HOST_LONG_BITS == 32
+ /* Make sure we do not require a double-word shift for the TLB load */
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index ffa373f..b8ce7db 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -472,6 +472,8 @@ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr);
+ 
+ /* exec.c */
+ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
++bool uc_page_link_add(struct uc_struct *uc, TranslationBlock *tb, int n);   // IC-705 patch 0009
++void uc_page_links_drop(struct uc_struct *uc);
+ 
+ MemoryRegionSection *
+ address_space_translate_for_iotlb(CPUState *cpu, int asidx, hwaddr addr,
+diff --git a/qemu/include/exec/gen-icount.h b/qemu/include/exec/gen-icount.h
+index d121bc4..9e174ae 100644
+--- a/qemu/include/exec/gen-icount.h
++++ b/qemu/include/exec/gen-icount.h
+@@ -32,12 +32,43 @@ static inline void gen_io_end(TCGContext *tcg_ctx)
+ 
+ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
+-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+-    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
++    TCGv_ptr puc;
++    TCGv_i32 tmp;
+     // IC-705 patch 0008
+     tcg_ctx->uc->count_op_total = NULL;
+     tcg_ctx->uc->count_op_b = NULL;
+     tcg_ctx->uc->count_nonit = 0;
++    if (tcg_ctx->delay_slot_flag == NULL) {
++        // IC-705 patch 0009: helper_check_exit_request's test in the translated code; the helper is called only
++        // when a stop is asked for. Nothing lives across the branch (this is the block's first code), and no
++        // temporary of ours does.
++        TCGLabel *l = gen_new_label(tcg_ctx);
++        // count_tb = NULL (the block before ended), unless this block's own count writes it in a moment
++        // (gen_uc_count_block, at the first instruction: not at the exit address or under a code hook)
++        if (tcg_ctx->uc->count_mode != 2 || uc_addr_is_exit(tcg_ctx->uc, tb->pc)
++            || HOOK_EXISTS_BOUNDED(tcg_ctx->uc, UC_HOOK_CODE, tb->pc)) {
++            TCGv_ptr pt = tcg_const_ptr(tcg_ctx, &tcg_ctx->uc->count_tb);
++            TCGv_i64 z = tcg_const_i64(tcg_ctx, 0);
++
++            tcg_gen_st_i64(tcg_ctx, z, pt, 0);
++            tcg_temp_free_i64(tcg_ctx, z);
++            tcg_temp_free_ptr(tcg_ctx, pt);
++        }
++        tmp = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, tmp, tcg_ctx->cpu_env,
++                       offsetof(ArchCPU, neg.icount_decr.u32) - offsetof(ArchCPU, env));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, tmp, 0, l);
++        tcg_temp_free_i32(tcg_ctx, tmp);
++        puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
++        tmp = tcg_const_i32(tcg_ctx, 0);
++        gen_helper_check_exit_request(tcg_ctx, puc, tmp);
++        tcg_temp_free_i32(tcg_ctx, tmp);
++        tcg_temp_free_ptr(tcg_ctx, puc);
++        gen_set_label(tcg_ctx, l);
++        return;
++    }
++    puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
++    tmp = tcg_const_i32(tcg_ctx, 0);
+     // Unicorn:
+     //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
+     //    because it marks the end of BB
+diff --git a/qemu/include/exec/tb-hash.h b/qemu/include/exec/tb-hash.h
+index 27dd041..268b418 100644
+--- a/qemu/include/exec/tb-hash.h
++++ b/qemu/include/exec/tb-hash.h
+@@ -24,27 +24,15 @@
+ #include "exec/exec-all.h"
+ #include "qemu/xxhash.h"
+ 
+-/* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+-   addresses on the same page.  The top bits are the same.  This allows
+-   TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
+-#define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+-#define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+-#define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+-
+-static inline unsigned int tb_jmp_cache_hash_page(struct uc_struct *uc, target_ulong pc)
+-{
+-    target_ulong tmp;
+-    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+-}
+-
++/* IC-705 patch 0009: QEMU's hash keeps the blocks of a page together, so that a page's flush clears a part of
++ * the cache; the code of a big program then shares few of the entries (IC-9700: a fifth of the lookups missed,
++ * nine of ten because another address held the entry, with no flush at all). This one spreads the addresses
++ * over all entries (they are even); a page's flush clears the whole cache (tb_flush_jmp_cache).
++ * An address has two entries: this one (always even) and the next (^ 1), which helper_lookup_tb_ptr alone reads
++ * and fills with what it pushes out of the first (two addresses, or one address with two sets of flags). */
+ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+ {
+-    target_ulong tmp;
+-    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++    return ((uint32_t)((uint32_t)pc * 0x9E3779B1u) >> (32 - TB_JMP_CACHE_BITS)) & ~1u;
+ }
+ 
+ static inline
+diff --git a/qemu/include/hw/core/cpu.h b/qemu/include/hw/core/cpu.h
+index e01ff76..91bae06 100644
+--- a/qemu/include/hw/core/cpu.h
++++ b/qemu/include/hw/core/cpu.h
+@@ -170,7 +170,7 @@ struct CPUWatchpoint {
+     QTAILQ_ENTRY(CPUWatchpoint) entry;
+ };
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 13  /* IC-705 patch 0009: 12 in QEMU */
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /* work queue */
+diff --git a/qemu/softmmu/cpus.c b/qemu/softmmu/cpus.c
+index afb8bbe..3bb098d 100644
+--- a/qemu/softmmu/cpus.c
++++ b/qemu/softmmu/cpus.c
+@@ -223,7 +223,11 @@ void resume_all_vcpus(struct uc_struct* uc)
+     // if we dont do this, next time we cannot emulate at that address
+     if (uc->use_exits) {
+         g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void*)uc);
+-    } else {
++    } else if (uc->exit_seen || uc->exit_clean != uc->exits[uc->nested_level - 1]) {     // IC-705 patch 0009
++        uc->exit_clean = uc->exits[uc->nested_level - 1];
++        if (uc->nested_level == 1) {
++            uc->exit_seen = false;
++        }
+         uc_exit_invalidate_iter((gpointer)&uc->exits[uc->nested_level - 1], NULL, (gpointer)uc);
+     }
+ 
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index 37bbb84..150480d 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -2709,9 +2709,7 @@ static void gen_neon_dup_high16(TCGContext *tcg_ctx, TCGv_i32 var)
+ 
+ static inline bool use_goto_tb(DisasContext *s, target_ulong dest)
+ {
+-    struct uc_struct *uc = s->uc;
+-    return (s->base.tb->pc & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK) ||
+-           ((s->base.pc_next - 1) & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK);
++    return true;    // IC-705 patch 0009: to another page too (uc_page_link_add)
+ }
+ 
+ static void gen_goto_ptr(TCGContext *tcg_ctx)
+diff --git a/uc.c b/uc.c
+index 1f5440b..cbce72f 100644
+--- a/uc.c
++++ b/uc.c
+@@ -548,6 +548,7 @@ uc_err uc_close(uc_engine *uc)
+ 
+     /* free */
+     g_free(uc->init_target_page);
++    g_free(uc->page_links);     // IC-705 patch 0009
+ 
+     // Other auxilaries.
+     g_free(uc->l1_map);

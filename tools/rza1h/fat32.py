@@ -378,7 +378,7 @@ class Fat32:
 # ---- whole folders between the PC and the card ---------------------------------------------------
 def copy_in(fs: Fat32, host, card_dir: str = "", overwrite: bool = True) -> tuple[int, int]:
     """Copy a PC file, or a folder with everything in it, into the card folder `card_dir`
-    (a folder keeps its own name: copy_in(fs, "E:/IC-705") makes IC-705 on the card).
+    (a folder keeps its own name: copy_in(fs, "card/IC-705") makes IC-705 on the card).
     Returns (files written, files left alone because they were there)."""
     from pathlib import Path
     host = Path(host)

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import format as F
 
-FORMAT_ID = "ic705-emulator-ic7300-dat-split/1"
+FORMAT_ID = "ic7300-dat-split/1"
 
 
 def sha256(b: bytes) -> str:

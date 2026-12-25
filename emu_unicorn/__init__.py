@@ -3,8 +3,8 @@
 
 This directory is the only place that imports Unicorn (GPL-2.0), so this
 directory is licensed GPL-2.0-only. Nothing outside emu_unicorn/ may import
-it (enforced by tests/test_license_boundary.py). It reads the main flash
-image from a file the user provides (README).
+it (enforced by tests/test_license_boundary.py). It reads the flash image
+from a file the user prepares.
 """
 
 # which unicorn.dll: before anything imports unicorn (C-2.2-13)

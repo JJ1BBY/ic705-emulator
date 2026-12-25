@@ -1,5 +1,5 @@
 """Serial sound interface (SSIF) audio streams, as the IC-705 firmware uses
-them (notes/sd-and-audio.md). RZ/A1H manual section 19: channel n at
+them. RZ/A1H manual section 19: channel n at
 0xE820B000 + 0x800 n; SSICR +0x00, SSISR +0x04, SSIFCR +0x10, SSIFSR +0x14,
 SSIFTDR +0x18, SSIFRDR +0x1C.
 
@@ -125,14 +125,14 @@ class Ssif:
         enables the receive and transmit DMA."""
         return (self.bus.ticks * self.rate * 2 // P0_HZ) & 1
 
+    def frame_ticks(self, frames: int) -> int:
+        return int(frames * P0_HZ / self.rate)
+
     FRAME_BYTES = 8                      # bytes of one frame in memory (two 32-bit slots: left, right)
 
     def frames_in(self, nbytes: int) -> int:
         """The frames a DMA transfer of nbytes carries (at least one)."""
         return max(nbytes, self.FRAME_BYTES) // self.FRAME_BYTES
-
-    def frame_ticks(self, frames: int) -> int:
-        return int(frames * P0_HZ / self.rate)
 
     def rx_bytes(self, ch: int, nbytes: int) -> bytes:
         frames = nbytes // 8

@@ -331,9 +331,13 @@ class PanelKeyTests(unittest.TestCase):
         self.assertEqual(p.status_frame()[2 + 52], 0)
 
 
+MADE_UP = {"sub": "9.87-X00", "dsp": "7.65", "dv": "6.54", "fpga": "5.43"}
+
+
 class DspVersionTests(unittest.TestCase):
     def test_version_query_after_load_and_p7_6(self):
         b = Bus()
+        b.versions_are(MADE_UP)
         base, ppr7 = 0xE800E000, 0xFCFE321C
         p76 = lambda: b.read(0, ppr7, 2) >> 6 & 1
         self.assertEqual(p76(), 1)                     # high during the DSP load
@@ -347,28 +351,46 @@ class DspVersionTests(unittest.TestCase):
         b.read(0, base + 0x04, 4)
         b.write(0, base + 0x04, 4, 0xFFFFFFFF)
         b.advance(b.rspi[3].MIN_FRAME_TICKS * 4)
-        self.assertEqual(b.read(0, base + 0x04, 4), 0xF1333036)   # "3.06", digits 01
+        self.assertEqual(b.read(0, base + 0x04, 4), 0xF1373635)   # "7.65", digits 01
         self.assertEqual(p76(), 0)
 
 
 class PanelStatusTests(unittest.TestCase):
     def test_default_status_version_and_temperature(self):
-        st = Bus().panel.status
+        b = Bus()
+        self.assertEqual(b.panel.status[3:15], bytes(12))     # none before the program said what it wants
+        b.versions_are(MADE_UP)
+        st = b.panel.status
         version = bytes([st[3]]) + b"." + st[4:6] + b"-" + st[6:9]
-        self.assertEqual(version, b"1.20-J00")
+        self.assertEqual(version, b"9.87-X00")
+        b.versions_are({**MADE_UP, "sub": "1.11-Y00"})        # one that is there stays
+        self.assertEqual(b.panel.status, st)
         temp = st[43] * 128 + st[44]
         self.assertTrue(7 <= temp <= 982)
+        self.assertEqual(st[0:3], bytes([0x61, 0, 0]))        # receives 0.03-146 and 430-440 MHz
+        self.assertEqual(st[15:31], bytes(16))                # and no transmit bands of its own
+
+    def test_a_settings_memory_from_before_gets_the_bands(self):
+        from tools.rza1h.peers import EEPROM_BANDS, eeprom_match_bands, eeprom_physical, eeprom_write_logical
+        t = Bus().i2c_bus0
+        read = lambda: bytes(t._mem(d)[a] for d, a in (eeprom_physical(EEPROM_BANDS + i) for i in range(4)))  # noqa: E731
+        for before, after in ((b"\xff\xff\xff\xff", b"\xff\xff\xff\xff"), (b"\x01\2\3\0", b"\x01\2\3\0"),
+                              (bytes(4), b"\x61\0\0\0")):
+            eeprom_write_logical(t, EEPROM_BANDS, before)
+            self.assertEqual(eeprom_match_bands(t), before != after)
+            self.assertEqual(read(), after)
 
 
 class DvDspTests(unittest.TestCase):
     def test_version_request_and_reply_by_polling(self):
         from tools.rza1h.peers import DvDspPeer
         d = DvDspPeer(None)
+        d.VERSION = b"6.54-000"
         for x in (0x03, 0x00, 0x00, 0xFF):             # host frame: L=3, cmd 0, data 0, end
             self.assertEqual(d.byte(0, x), 0xFF)
         got = bytes(d.byte(0, 0xFF) for _ in range(0x17))
         self.assertEqual(got[:2], bytes([0x16, 0x00]))
-        self.assertEqual(got[10:14], b"1.41")           # data bytes 8.. -> struct +0x37
+        self.assertEqual(got[10:14], b"6.54")           # data bytes 8.. -> struct +0x37
         self.assertEqual(got[-1], 0xFF)
         self.assertEqual(d.byte(0, 0xFF), 0xFF)        # nothing more to send
 
@@ -469,6 +491,32 @@ class IdleInputTests(unittest.TestCase):
         self.assertEqual(b.read(0, 0xFCFE3214, 2) & ((1 << 5) | (1 << 1)), 0)   # P5_5, P5_1 low
         st = b.panel.status
         self.assertEqual(st[47] << 7 | st[48], 0x300)
+
+
+class I2cLumpTests(unittest.TestCase):
+    """peers.I2cTargets: data bytes handed over in lumps (the C bit-banged peer) or one by one: the same."""
+
+    def test_same_as_byte_by_byte(self):
+        from tools.rza1h.peers import I2cTargets
+        a, b = I2cTargets(), I2cTargets()
+        for t in (a, b):
+            t.pointer_bytes[0x53] = 2
+            t.memory[0x53] = bytearray(range(256)) * 256
+            t.start(0xA6)
+        for x in (0xFF, 0xF8, 1, 2, 3):
+            a.write(x)
+        b.write_lump(bytes((0xFF, 0xF8, 1, 2, 3)))
+        a.start(0xA7), b.start(0xA7)
+        one = bytes(a.read() for _ in range(9))                 # over the end of the memory
+        got = b.peek(64)
+        self.assertEqual(got, one[:5])                          # up to the end
+        b.read_lump(5)
+        got += b.peek(4)
+        b.read_lump(4)
+        self.assertEqual(got, one)
+        a.end(), b.end()
+        self.assertEqual(vars(a), vars(b))
+        self.assertEqual(I2cTargets().peek(4), b"")             # nobody addressed
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Command lists of the R-GPVG graphics processor: parsing and path filling.
 
 Everything here is inferred from the IC-705 firmware's GPU driver and from
-captured lists (notes/emulator.md items 27-31); the R-GPVG registers are not
+captured lists; the R-GPVG registers are not
 in the public RZ/A1H manual. Path segment numbers follow the public OpenVG
 1.1 specification (MOVE_TO 2, LINE_TO 4, HLINE_TO 6, VLINE_TO 8, QUAD_TO 10,
 CUBIC_TO 12; odd = relative). No CPU emulator is imported.
@@ -243,9 +243,30 @@ def _pixel_list(regs, w, h, width, height):
     return [(gx, gy, col, r) for gy, r in rws for gx, col in cols]
 
 
+def _draw_rows(row_fn, axes, rows: list[bytes], base: int, dest_stride: int, read, write) -> int:
+    """draw_image / draw_image_argb with the C row functions (tools/rza1h/c/rzabus.c): every destination row is
+    read once, drawn by row_fn and written once if a pixel of it changed. The same pixels as the loops below."""
+    import ctypes
+    cols, rws = axes
+    if not cols:
+        return 0
+    x0, x1, k = min(gx for gx, _ in cols), max(gx for gx, _ in cols), len(cols)
+    gxs = (ctypes.c_int32 * k)(*[gx - x0 for gx, _ in cols])
+    srcs = (ctypes.c_int32 * k)(*[col for _, col in cols])
+    n, size = 0, 2 * (x1 - x0 + 1)
+    for gy, r in rws:
+        addr = base + gy * dest_stride + 2 * x0
+        buf = ctypes.create_string_buffer(bytes(read(addr, size)), size)
+        got = row_fn(buf, bytes(rows[r]), gxs, srcs, k)
+        if got:
+            write(addr, buf.raw)
+            n += got
+    return n
+
+
 def draw_image(rows: list[bytes], regs: dict[int, int], base: int, dest_stride: int,
                write: Callable[[int, bytes], None], width: int = 480, height: int = 272,
-               rgba: tuple | None = None, read: Callable[[int, int], bytes] | None = None) -> int:
+               rgba: tuple | None = None, read: Callable[[int, int], bytes] | None = None, lib=None) -> int:
     """Draw an 8-bit (grey/alpha) image, given as rows in GPU order (row r =
     GPU y = r of its bottom-up surface), with the list's matrix (scale and
     translation; nearest pixel) into an RGB565 bottom-up surface. Zero pixels
@@ -253,10 +274,13 @@ def draw_image(rows: list[bytes], regs: dict[int, int], base: int, dest_stride: 
     `rgba` (the paint colour) the pixel value is the coverage of that colour,
     blended over the destination (the boot logo: the ring of the "i" comes
     with a red paint, the letters with a grey one that fades in). Returns the
-    number of pixels written."""
-    pixels = _pixel_list(regs, len(rows[0]) if rows else 0, len(rows), width, height)
+    number of pixels written. lib: the C library (rzabus.load), for whole rows at a time."""
     if dest_stride >= 0x80000000:
         dest_stride -= 1 << 32
+    axes = _image_axes(regs, len(rows[0]) if rows else 0, len(rows), width, height) if lib and read and rgba is None else None
+    if axes is not None:
+        return _draw_rows(lib.rza_row_grey, axes, rows, base, dest_stride, read, write)
+    pixels = _pixel_list(regs, len(rows[0]) if rows else 0, len(rows), width, height)
     n = 0
     if rgba is not None:
         pr, pg, pb, pa = rgba
@@ -284,12 +308,15 @@ def draw_image(rows: list[bytes], regs: dict[int, int], base: int, dest_stride: 
 
 def draw_image_argb(rows: list[bytes], regs: dict[int, int], base: int, dest_stride: int,
                     read: Callable[[int, int], bytes], write: Callable[[int, bytes], None],
-                    width: int = 480, height: int = 272) -> int:
+                    width: int = 480, height: int = 272, lib=None) -> int:
     """Like draw_image, for 32-bit pixels (bytes B, G, R, A; format 0x41),
     alpha-blended over the RGB565 destination."""
-    pixels = _pixel_list(regs, len(rows[0]) // 4 if rows else 0, len(rows), width, height)
     if dest_stride >= 0x80000000:
         dest_stride -= 1 << 32
+    axes = _image_axes(regs, len(rows[0]) // 4 if rows else 0, len(rows), width, height) if lib else None
+    if axes is not None:
+        return _draw_rows(lib.rza_row_argb, axes, rows, base, dest_stride, read, write)
+    pixels = _pixel_list(regs, len(rows[0]) // 4 if rows else 0, len(rows), width, height)
     n = 0
     for gx, gy, col, r in pixels:
         b, g, rr, a = rows[r][4 * col:4 * col + 4]

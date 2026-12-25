@@ -3,8 +3,10 @@
 skipped is called anyway; any change it makes (model attributes, register writes, GIC
 events) is recorded. The record must be empty.
 
-    IC705_C_BUS=1 IC705_C_GATE_CHECK=1 .venv/Scripts/python -m emu_unicorn.gatecheck snap work/snap_main_now.bin 300000000
-    IC705_C_BUS=1 IC705_C_GATE_CHECK=1 .venv/Scripts/python -m emu_unicorn.gatecheck boot 200000000
+    IC705_C_BUS=1 IC705_C_GATE_CHECK=1 .venv/Scripts/python -m emu_unicorn.gatecheck 300000000 \\
+        --flash work/705J140.flash.bin --snap work/snap_main_now.bin
+    IC705_C_BUS=1 IC705_C_GATE_CHECK=1 .venv/Scripts/python -m emu_unicorn.gatecheck 200000000 \\
+        --flash work/ic9700/9700_150.flash.bin --eeprom work/ic9700/eeprom_after_init.bin
 """
 from __future__ import annotations
 
@@ -20,18 +22,16 @@ from emu_unicorn import compare
 def main() -> int:
     assert os.environ.get("IC705_C_BUS") == "1" and os.environ.get("IC705_C_GATE_CHECK") == "1"
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["snap", "boot"])
-    ap.add_argument("rest", nargs="+")
+    ap.add_argument("steps", type=int)
+    ap.add_argument("--flash", required=True, help="flash image; the radio is told from it")
+    ap.add_argument("--snap", help="snapshot to start from")
+    ap.add_argument("--eeprom", help="EEPROM image, to start from power-on")
+    ap.add_argument("--spi4", help="the IC-705's part_a image (power-on)")
     a = ap.parse_args()
-    if a.mode == "snap":
-        args = argparse.Namespace(snap=a.rest[0], boot=False, flash="work/705J140.flash.bin", eeprom=None,
-                                  spi4=None)
-        n = int(a.rest[1])
-    else:
-        args = argparse.Namespace(snap=None, boot=True, flash="work/705J140.flash.bin",
-                                  eeprom="work/eeprom_after_init.bin", spi4="work/705J140/part_a.img")
-        n = int(a.rest[0])
-    m = compare._build(args)
+    if bool(a.snap) == bool(a.eeprom):
+        ap.error("either --snap or --eeprom")
+    n = a.steps
+    m = compare._build(a).m
     done = 0
     while done < n:
         step = min(10_000_000, n - done)

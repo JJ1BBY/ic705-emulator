@@ -1,5 +1,5 @@
 """Run the same random accesses on the Python models (tools/stm32l0/bus.py) and the C models
-(tools/stm32l0/c/stm32l0.c, through cbus.CBus) and compare every answer and the whole state.
+(tools/stm32l0/c/stm32l0.c, through cbus.CBus) and compare every answer and the whole state (MIT).
 Used by tests/test_stm32l0.py; `python -m tools.stm32l0.equiv [ops] [seed]` runs it by hand."""
 
 from __future__ import annotations

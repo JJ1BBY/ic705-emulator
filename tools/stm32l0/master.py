@@ -1,6 +1,6 @@
-"""The main CPU's end of the sub-CPU link, driven against the sub-CPU model.
+"""The main CPU's end of the sub-CPU link, driven against the sub-CPU model (MIT).
 
-Pins and order follow notes/sub-cpu-link.md (both firmwares read; the pairing of the
+Pins and order are from both firmwares (the pairing of the
 lines is inferred from the two orders matching):
 
     sub PC13 <- main P7_11  request: low while the main wants to send

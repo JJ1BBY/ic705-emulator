@@ -5,7 +5,7 @@
 
 A read of SD_BUF0, an RSPI SPDR or a SCIF SCFRDR takes data out of a FIFO. The stop at a polled
 register runs the reading instruction again; there, that dropped a word (the SD host read without
-DMA, 32 equal words in a row: the opening picture's black pixels; notes/emulator.md).
+DMA, 32 equal words in a row: the opening picture's black pixels).
 """
 
 from __future__ import annotations

@@ -50,7 +50,9 @@ typedef struct {
     int32_t skip_polls, poll_repeat, adaptive, chain_on;
     uint32_t ins_per_tick, max_chunk, pc_out, poll_addr, poll_size, poll_n;
     int32_t poll_valid, short_n, short_k, pad;      /* short_n, short_k: T-3 */
-    uint64_t irqs_total;                             /* interrupts taken, never reset (irqs_taken: per run) */
+    uint64_t irqs_total;                             /* 3-4: interrupts taken, never reset (irqs_taken: per run) */
+    int32_t asleep, press;                           /* standby (at_wfi below): the CPU sleeps at a WFI; call the
+                                                      * machine's press function when it gets there */
 } cs_shared;
 
 typedef void (*rest_fn)(void);                                      // Bus._advance_rest (the models still in Python)
@@ -69,6 +71,8 @@ struct cs {
     rest_next_fn rest_next;
     reprotect_fn reprotect;
     rest_part_fn rest_part;
+    reprotect_fn press;
+    uint64_t sleep_mark;
     win_ctx wins[8];
     int nwin;
     /* C-2.9: Bus._next_event_rest kept while no Python code ran (rza_py_gen_ptr counts the calls from C
@@ -77,6 +81,13 @@ struct cs {
     int rn_mode, rn_valid;
     int64_t rn_gen, rn_val;
     uint64_t rn_calls, rn_hits, rn_bad;
+    /* 2026-12-25: loops that wait on RAM or a timer (spin.c). ram: the machine's RAM (NULL: never). spin_next:
+     * the last slice looked like such a loop; spin_skip / spin_back: slices to leave to Unicorn after a try
+     * that got nowhere (doubling) */
+    uint8_t *ram;
+    uint32_t ram_base, ram_size;
+    int spin_on, spin_next, spin_skip, spin_back;
+    uint64_t spin_slices, spin_insns, spin_tries, wait_reads;      /* wait_reads: see waits_on */
 };
 #define PYGEN(c) (++*rza_py_gen_ptr((c)->bus))
 
@@ -191,28 +202,35 @@ static int fifo_read(uint32_t addr)
     return 0;
 }
 
-static uint64_t mmio_read(uc_engine *uc, uint64_t off, unsigned size, void *ud)
+/* a timer's count or a port's pins: reads that spin.c can do */
+static inline int waits_on(uint32_t addr) { return (addr & 0xFFFFFBFFu) == 0xFCFEC004u || (addr & 0xFFFFFFC0u) == 0xFCFE3200u; }
+
+/* A register read by the CPU, with its counting; sh->polling is set when it ends the slice. */
+static inline uint64_t bus_read(cs_t *c, uint32_t addr, uint32_t size)
 {
-    win_ctx *w = ud;
-    cs_t *c = w->c;
     cs_shared *sh = &c->sh;
-    uint32_t addr = w->base + (uint32_t)off;
-    uint64_t pt = PT();
     sh->mmio_count++;
+    c->wait_reads += waits_on(addr);
     uint64_t v = rza_read(c->bus, addr, size);
     if (sh->skip_polls && !fifo_read(addr)) {
         if (sh->poll_valid && sh->poll_addr == addr && sh->poll_size == size && sh->poll_val == v) {
             sh->poll_n++;
-            if (sh->poll_n == (uint32_t)sh->poll_repeat) {
-                sh->polling = 1;
-                p_emu_stop(uc);
-            }
+            if (sh->poll_n == (uint32_t)sh->poll_repeat) sh->polling = 1;
         } else {
             sh->poll_valid = 1; sh->poll_addr = addr; sh->poll_size = size; sh->poll_val = v;
             sh->poll_n = 1;
         }
     }
-    if (sh->error) p_emu_stop(uc);
+    return v;
+}
+
+static uint64_t mmio_read(uc_engine *uc, uint64_t off, unsigned size, void *ud)
+{
+    win_ctx *w = ud;
+    cs_t *c = w->c;
+    uint64_t pt = PT();
+    uint64_t v = bus_read(c, w->base + (uint32_t)off, size);
+    if (c->sh.polling || c->sh.error) p_emu_stop(uc);
     PADD(2, pt); PCNT(3);
     return v;
 }
@@ -256,6 +274,7 @@ EXPORT int cs_map(cs_t *c, uint32_t base, uint32_t size)
     return p_mmio_map(c->uc, base, size, (void *)mmio_read, w, (void *)mmio_write, w);
 }
 
+EXPORT void cs_set_press(cs_t *c, reprotect_fn f) { c->press = f; }
 EXPORT void cs_set_callbacks(cs_t *c, rest_fn a, rest_next_fn b, reprotect_fn r, rest_part_fn p)
 {
     c->rest_part = p;
@@ -263,6 +282,13 @@ EXPORT void cs_set_callbacks(cs_t *c, rest_fn a, rest_next_fn b, reprotect_fn r,
     c->rest_next = b;
     c->reprotect = r;
 }
+
+#include "spin.c"
+EXPORT void cs_set_ram(cs_t *c, uint8_t *ram, uint32_t base, uint32_t size) { c->ram = ram; c->ram_base = base; c->ram_size = size; }
+EXPORT void cs_spin_mode(cs_t *c, int on) { c->spin_on = on; c->spin_next = c->spin_skip = 0; c->spin_back = 1; }
+EXPORT void cs_spin_stats(cs_t *c, uint64_t *out) { out[0] = c->spin_tries; out[1] = c->spin_slices; out[2] = c->spin_insns; }
+/* for the tests: run up to n instructions here, from and to Unicorn's registers */
+EXPORT uint64_t cs_interp(cs_t *c, uint64_t n) { return spin_run(c, n); }
 
 // Bus.next_event: the earliest of the C timers and the models still in Python (-1: none)
 static int64_t next_event(cs_t *c)
@@ -303,6 +329,36 @@ static int wait_hint(cs_t *c)
     return (w & 0x0FFFFFFEu) == 0x0320F002u ? 4 : 0;
 }
 
+/* Software and deep standby (hardware manual 55, STBCR1 bit 7 STBY): the program sets STBY and executes a WFI;
+ * the chip then sleeps until an interrupt. Unicorn steps over a WFI and ends emu_start there, so a slice that
+ * ran one ends with the PC just behind it. With STBY set and no interrupt since the CPU fell asleep, the PC goes
+ * back to the WFI: the rest of the slice is idle, and the next one starts at the WFI again. Without this a
+ * switched-off radio ran round its standby loop all the time (the IC-7300: 0.009 of real time). No code hook at
+ * the WFI's address: one UC_HOOK_CODE anywhere makes Unicorn count every instruction of the program by a call
+ * (10 ns each instead of 0.3-1; the main screen ran at 1.7 instead of 3.0). */
+#define STBCR1 0xFCFE0020u
+static void at_wfi(cs_t *c)
+{
+    cs_shared *sh = &c->sh;
+    uint32_t pc = 0, cpsr = 0, w = 0;
+    p_reg_read(c->uc, UC_ARM_REG_PC, &pc);
+    p_reg_read(c->uc, UC_ARM_REG_CPSR, &cpsr);
+    uint32_t size = (cpsr & 0x20) ? 2 : 4;
+    if (p_mem_read(c->uc, pc - size, &w, size) != UC_ERR_OK) return;
+    if (size == 2 ? w != 0xBF30 : (w & 0x0FFFFFFFu) != 0x0320F003u) return;
+    if (sh->press) {                                    /* the user presses POWER now: the key's interrupt wakes it */
+        sh->press = 0;
+        PYGEN(c); c->press();
+    } else if ((sh->asleep && sh->irqs_total != c->sleep_mark) || rza_gic_irq_line(c->bus)) {
+        sh->asleep = 0;                                 /* woken: the program goes on behind the WFI */
+        return;
+    } else sh->polling = 1;                             /* the rest of the slice is idle time */
+    pc = (pc - size) | (size == 2);
+    p_reg_write(c->uc, UC_ARM_REG_PC, &pc);
+    sh->asleep = 1;
+    c->sleep_mark = sh->irqs_total;
+}
+
 #define NREG 13
 static const int GP[NREG] = {
     UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5,
@@ -339,6 +395,8 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
     sh->irqs_taken = 0;
     c->rn_valid = 0;                         /* C-2.9: Python ran between the runs */
     int budget = 0, short_next = 0;
+    uint32_t pc_end = pc;
+    c->spin_next = 0;
     uint64_t pt_run = PT();
 #ifdef CS_PROF
     cs_apply_mode(uc);
@@ -353,12 +411,15 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
                 if ((uint64_t)lim < n) n = (uint64_t)lim;
             }
         }
+        int was_short = short_next;
         if (short_next && (uint64_t)sh->short_n < n) n = (uint64_t)sh->short_n;
-        uint64_t mmio0 = sh->mmio_count, irq0 = sh->irqs_taken;
+        uint64_t mmio0 = sh->mmio_count, irq0 = sh->irqs_taken, waits0 = c->wait_reads;
         sh->polling = 0;
         sh->poll_valid = 0;
         uint64_t pt = PT();
+        uc_err err = UC_ERR_OK;
 #ifdef CS_PROF
+        if (cs_mode) {
         size_t ucount = (size_t)n;
         if (cs_mode == 1) { cs_budget = n; cs_exec = 0; ucount = 0; }
         else if (cs_mode == 2) { cs_budget = cs_cap; cs_exec = 0; ucount = 0; }
@@ -366,7 +427,7 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
             if (cs_rec_i >= cs_rec_n) { sh->uc_err = -1; status = 2; break; }
             n = cs_rec[2 * cs_rec_i++]; ucount = 0;
         }
-        uc_err err = p_emu_start(uc, pc | ((cpsr & 0x20) ? 1u : 0u), 0xFFFFFFFFull, 0, ucount);
+        err = p_emu_start(uc, pc | ((cpsr & 0x20) ? 1u : 0u), 0xFFFFFFFFull, 0, ucount);
         if (cs_mode == 1 || cs_mode == 2) {
             /* the time advance n stays what the loop asked for (a slice that ends at a WFE or a
              * polled register leaves the rest of n as idle time, as with count=); a slice that ran
@@ -379,9 +440,24 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
                 cs_rec_n = cs_rec_i;
             }
         }
-#else
-        uc_err err = p_emu_start(uc, pc | ((cpsr & 0x20) ? 1u : 0u), 0xFFFFFFFFull, 0, (size_t)n);
+        } else
 #endif
+        {
+        uint64_t ran = 0;
+        if (c->spin_next && c->spin_on) {                  /* a loop that waits on RAM or a timer? (spin.c) */
+            if (c->spin_skip) c->spin_skip--;
+            else {
+                ran = spin_run(c, n);
+                c->spin_tries++;
+                c->spin_insns += ran;
+                if (ran * 8 >= n) { c->spin_slices++; c->spin_back = 1; }
+                else { c->spin_skip = c->spin_back; if (c->spin_back < 64) c->spin_back *= 2; }
+                if (ran) { p_reg_read(uc, UC_ARM_REG_PC, &pc); p_reg_read(uc, UC_ARM_REG_CPSR, &cpsr); }
+            }
+        }
+        if (ran < n)
+            err = p_emu_start(uc, pc | ((cpsr & 0x20) ? 1u : 0u), 0xFFFFFFFFull, 0, (size_t)(n - ran));
+        }
         PADD(0, pt); PCNT(1);
 #ifdef CS_PROF
         { uint64_t dt = __rdtsc() - pt;     /* by how the slice ended: 12/13 error (WFE), 14/15 polled register */
@@ -411,6 +487,7 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
                 sh->wait_hints++;
             }
         }
+        if (err == UC_ERR_OK && !sh->polling && !sh->error && (rza_get(c->bus, STBCR1, 1) & 0x80)) at_wfi(c);
         if (sh->error) { status = 3; break; }
         if (sh->polling) sh->poll_skips++;
         if (sh->reprotect) {
@@ -464,7 +541,12 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
             sh->irqs_total++;
             taken = 1;
         }
+        uint32_t pc_was = pc_end;
         p_reg_read(uc, UC_ARM_REG_PC, &pc);
+        pc_end = pc;
+        /* two slices ended at the same place, with no register used but a timer's or a port's, and no WFE */
+        c->spin_next = sh->mmio_count - mmio0 == c->wait_reads - waits0 && err == UC_ERR_OK && !taken && !sh->polling
+                       && (sh->mmio_count == mmio0 ? pc - pc_was + 64 < 128 : pc - pc_was + 256 < 512);
         /* T-3: after an interrupt was taken, another one that waits only for this handler to end
          * (or for IRQ to be unmasked) is looked at again soon, not at the end of a long slice */
         if (taken) budget = sh->short_k;
@@ -478,7 +560,13 @@ EXPORT int cs_run(cs_t *c, uint64_t steps, uint32_t pc, uint64_t chunk, uint64_t
             h = mix(h, taken);
             sh->chain_h = h;
         }
-        if (sh->adaptive && sh->mmio_count == mmio0 && sh->irqs_taken == irq0) {
+        /* After a short slice the length starts at `chunk` again: the short ones run in an interrupt's handler, and
+         * a handler that touches no peripheral for a while (the IC-9700's timer interrupt copies RAM) is not quiet
+         * time. Doubled over eight of them, the next slice went past the time the handler then wrote for its next
+         * interrupt, and the timer came one round of its counter (2 ms) late: the program's milliseconds ran at 65 % */
+        if (was_short) {
+            span = chunk;
+        } else if (sh->adaptive && sh->mmio_count == mmio0 && sh->irqs_taken == irq0) {
             span *= 2;
             if (span > sh->max_chunk) span = sh->max_chunk;
         } else {

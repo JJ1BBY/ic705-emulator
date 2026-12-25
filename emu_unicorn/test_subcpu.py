@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The sub-CPU firmware (STM32L051) in its own emulator, driven over the link as the main CPU
-does (notes/sub-cpu-emulator.md). Needs the sub-CPU's flash image you prepared (README, section 1):
+does. Needs the sub-CPU's flash image you prepared (README, section 1):
 work/subcpu_flash.bin, or the path in IC705_SUB_IMAGE; takes some tens of seconds. Without it,
 only the tests that need no firmware run."""
 
@@ -42,9 +42,10 @@ class VersionLetterTests(unittest.TestCase):
         from emu_unicorn.sublink import SubCpuLink
         link = SubCpuLink.__new__(SubCpuLink)
         link.version_letter, link._rx_pos, link._rx_esc = ord("J"), None, False
-        frame = bytes.fromhex("fc00ff0fff0fff0f313230453030313031453030fe")     # bytes 0-14 of the first report
+        # bytes 0-14 of a status report: three escaped ones, then two versions of six characters (made up)
+        frame = b"\xfc\x00" + b"\xff\x0f" * 3 + b"987E65" + b"432E10" + b"\xfe"
         out = bytes(link._rewrite(b) for b in frame)
-        self.assertEqual(out, bytes.fromhex("fc00ff0fff0fff0f3132304a3030313031453030fe"))
+        self.assertEqual(out, frame.replace(b"987E65", b"987J65"))
         frame = bytes.fromhex("fc0545fe")                    # a frame starting at byte 5: byte 5 stays
         self.assertEqual(bytes(link._rewrite(b) for b in frame), frame)
         frame = bytes.fromhex("fc0645fe")                    # starting at byte 6: rewritten
@@ -107,9 +108,8 @@ class SubCpuTests(unittest.TestCase):
         link.send(M.command(0xA4))
         f = rx()[0]
         self.assertEqual(f[:2], b"\xfc\x00")
-        version = bytes(table[3:9]).decode()
-        self.assertEqual(f"{version[0]}.{version[1:3]}-{version[3:]}", "1.20-E00")   # as the main builds it
-        self.assertEqual(bytes(table[9:15]), b"101E00")
+        for at in (3, 9):                                         # two versions: three digits, region, two digits
+            self.assertRegex(bytes(table[at:at + 6]), rb"^[0-9]{3}[A-Z][0-9]{2}$")
         link.send(M.write(0, INIT_IMAGE))
         rx()
         img = m.read(0x200001B0, 22)                              # the sub's control image

@@ -1,5 +1,5 @@
 """The STM32L051 peripheral models in C (tools/stm32l0/c/stm32l0.c), seen from Python as
-tools/stm32l0/bus.py's Bus (standard library only; notes/sub-cpu-in-tools.md 3.8).
+tools/stm32l0/bus.py's Bus (MIT, standard library only).
 
 The C models are the same code as the Python classes, line by line; the Python classes stay the
 reference (IC705_SUB_C=0 uses them, tests/test_stm32l0.py runs both on the same accesses). Here:

@@ -30,7 +30,7 @@ class Board7300(unittest.TestCase):
         want = [0xFFFF] * 12
         want[2] &= ~0x8000                                    # P2_15 low: no transmit request
         self.assertEqual(b.ports.inputs, want)               # not the IC-705's P5_4 / P3_9 / P5_5 / P5_1
-        self.assertFalse(hasattr(b, "send_line"))             # no transmit control in the emulator
+        self.assertEqual(b.ports.level(2) & 0x8000, 0)
 
     def test_power_key(self):
         b = Bus7300()

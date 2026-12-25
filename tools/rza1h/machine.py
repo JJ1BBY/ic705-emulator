@@ -1,7 +1,7 @@
 """Memory map and peripheral bus of the RZ/A1H as used by the IC-705 firmware.
 
 Addresses and register names were checked against the RZ/A1H hardware manual
-(R01UH0403EJ0700); see notes/emulator.md.
+(R01UH0403EJ0700).
 No CPU emulator is imported here.
 """
 
@@ -66,8 +66,8 @@ REGISTER_NAMES = {
 # 11: RIIC1 target 0x35 (8-bit address 0x6A) answers register 1 = 0x00 (T-5). NOT a
 #    value measured on the radio: the power-key state machine at 0x2001A438 retried the
 #    read twice (1.1 s each) when it got 0xFF; with 0x00 it takes the success path. The
-#    only result visible outside that state machine (RAM 0x203800C1) is 0 either way
-#    (notes/boot-wait.md). Revisit when the real value / timing is observed.
+#    only result visible outside that state machine (RAM 0x203800C1) is 0 either way.
+#    Revisit when the real value / timing is observed.
 # 12: main's Rgpvg change (899cb9c) taken in: copies go to the position 0x0818 and the
 #    copied extent is recorded (Rgpvg.copied); the drawn image is everything copied since
 #    the surface was cleared. Rgpvg stays in Python (not in the C version).
@@ -82,7 +82,7 @@ REGISTER_NAMES = {
 # 15 (C-2.10): the CPU, not a peripheral model: each RTOS thread's VFP registers are kept, as on the
 #    radio. Unicorn ran every VFP instruction whatever CPACR said, and in Non-secure state with NSACR = 0
 #    the firmware read CPACR as 0, so the RTOS switch (0x200057AC) never saved d0-d31 and all threads
-#    shared them (a title drawn with a broken pen position). Now NSACR.CP10 / CP11 = 1
+#    shared them (the AICW settings title drawn with a broken pen position). Now NSACR.CP10 / CP11 = 1
 #    (emu_unicorn/run.py _nsacr_vfp, also after loading an older snapshot) and Unicorn patch 0007 (a VFP
 #    instruction is UNDEF while CPACR.cp10 is off; the run loops enter UNDEF, cexc_take_undef): the
 #    RTOS's lazy VFP switch runs (UNDEF handler 0x200050DC -> 0x200054DC marks the thread). With the
@@ -136,6 +136,12 @@ class Bus:
     """Peripheral register space. Unknown registers behave as plain storage
     (a read returns the last value written, initially 0) and every access is
     counted and, up to `log_limit`, logged."""
+
+    # the radio whose wiring this is, its register windows and the plain memory outside the chip (base, size);
+    # another radio's bus class has its own (tools/rza1h/board.py)
+    board = "ic705"
+    windows = tuple(PERIPHERAL_WINDOWS)
+    extra_ram = ()
 
     log_limit: int = 5000
     regs: dict[int, int] = field(default_factory=dict)
@@ -204,7 +210,7 @@ class Bus:
             # P2_9 reads the word select (L/R clock) of the SSIF0 link; the
             # audio start-up (0x200FF07C) waits for its edges before it enables
             # the DMA, and only then turns on the CPU's audio processing
-            # (0x20380874). See notes/sd-and-audio.md.
+            # (0x20380874).
             self.ports.pull_downs[(2, 9)] = self.ssif.ws_level
         if (2, 3) not in self.ports.pull_downs:
             # P2_3 answers P2_2 (a DSP/FPGA configuration handshake; a guess): see
@@ -214,8 +220,10 @@ class Bus:
         if not hasattr(self, "sdhi"):
             from .sdhi import Sdhi
             self.sdhi = Sdhi(self)                   # SD host ch0, no card until insert()
-        elif self.sdhi.card is not None:
-            self.sdhi.card.reopen()
+        else:
+            self.sdhi.plain_flags()
+            if self.sdhi.card is not None:
+                self.sdhi.card.reopen()
         if not hasattr(self, "l2c_ops"):
             # L2C-310 background operations by way (cache sync 0x730, invalidate
             # 0x77C, clean 0x7BC, clean and invalidate 0x7FC): the hardware clears
@@ -263,13 +271,52 @@ class Bus:
         # DSFR (deep standby cancel source flags): the IC-705 sleeps in deep
         # standby while "off"; model a power-on as a wake-up by a change on
         # P3_9 (bit13, RZ/A1H manual), which the start-up code at 0x2007BC44
-        # reads. P3_9 is taken to be the power key (an inference).
+        # reads. (POWER itself is P8_7, seen on the real radio; what P3_9 is is
+        # not known: it never moved there.)
         self._put(0xFCFF1808, 2, 0x2000)
+        if STB_PAIRS[0][1] not in self.read_hooks:
+            _standby_acks(self)
+
+        start = self.scif[3].base + 0x04             # SCBRR of the sub-CPU's link: the program sets it up before
+        if start not in self.write_hooks:            # it asks any partner for its version
+            self.on_write(start, 1, self._links_start)
+
+    def _links_start(self, _v: int) -> None:
+        if self.mem_read is not None and self.dspver.VERSIONS is None:        # (None: a bus without a CPU)
+            self.learn_versions()
+
+    def loaded(self) -> None:
+        """After a snapshot is loaded and mem_read is set, before the registers move into C: one made before the
+        versions came from the program, and after the program asked for them, gets them here (with C and without)."""
+        dsp = self.__dict__.get("dspver")                                    # the IC-705 only
+        if dsp is not None and dsp.VERSIONS is None and not dsp.booting and self.mem_read is not None:
+            self.learn_versions()
+
+    def learn_versions(self) -> None:
+        """The partners take the versions the program in RAM wants (none is kept here: program_form.py)."""
+        from .program_form import PROGRAM, PROGRAM_SPAN, ic705_versions
+        if self.mem_read is None:
+            raise RuntimeError("the versions come from the program, and this bus has no memory to read it from")
+        self.versions_are(ic705_versions(bytes(self.mem_read(PROGRAM, PROGRAM_SPAN))))
+
+    def versions_are(self, versions: dict[str, str]) -> None:
+        """versions: "sub" (d.dd-xxx), "dsp", "fpga" and "dv" (d.dd)."""
+        self.dspver.versions_are(versions["dsp"], versions["fpga"])
+        self.dvdsp.VERSION = versions["dv"].encode("ascii") + b"-000"
+        if hasattr(self.panel, "version_is"):        # (the real sub-CPU's firmware speaks for itself)
+            self.panel.version_is(versions["sub"])
 
     # Memory access for bus masters (DMA). The CPU front end sets these to
     # functions that read/write its RAM; tools/rza1h stays emulator-free.
     mem_read: Callable[[int, int], bytes] | None = None
     mem_write: Callable[[int, bytes], None] | None = None
+
+    def bus_read_bytes(self, addr: int, n: int) -> bytes:
+        """A bus master reads n bytes at addr: memory, or registers outside the chip as they stand."""
+        for base, size, _ in self.windows[len(PERIPHERAL_WINDOWS):]:
+            if base <= addr < base + size:
+                return b"".join(self._get(a, 4).to_bytes(4, "little") for a in range(addr, addr + n, 4))[:n]
+        return self.mem_read(addr, n)
 
     def bus_write_bytes(self, addr: int, data: bytes) -> None:
         """A bus master writes `data` at `addr` (MMIO goes through the models)."""
@@ -460,7 +507,7 @@ class SpibscFlash:
     Flash commands (generic serial NOR): 0x06/0x04 write enable/disable,
     0x05/0x01 read/write status, 0x02 page program (256-byte pages), 0xD8
     64 KiB block erase, 0x20 4 KiB and 0x52 32 KiB erase, 0x03 read. The
-    firmware's own flash writes (for example an opening picture) use 0x06, 0xD8, 0x02.
+    firmware's updater uses 0x06, 0xD8, 0x02 (0x20069304, 0x200691A0).
     Erasing and programming take time: after an erase or a page program the
     status bit 0 (WIP) reads 1 for ERASE_S / PROGRAM_S seconds of emulated
     time (the firmware waits for it in a loop with interrupts on, 0x200690B0,
@@ -495,6 +542,7 @@ class SpibscFlash:
 
     on_mode = None
     manual = False
+    config = 0                 # the configuration register (command 0x35), when the board gives one
     cmd = None                 # class defaults for instances from older snapshots
     addr = 0
 
@@ -547,7 +595,7 @@ class SpibscFlash:
                 self.addr = (self.addr & ~0xFF) | ((self.addr + 1) & 0xFF)   # wrap in the page
             self.log.append(("program", self.addr - n & (self.SIZE - 1), n))
         busy = 1 if self.bus.ticks < self.busy_until else 0
-        reply = (self.status | busy) * 0x01010101 if self.cmd == 0x05 else 0
+        reply = (self.status | busy) * 0x01010101 if self.cmd == 0x05 else self.config * 0x01010101 if self.cmd == 0x35 else 0
         if n and value & 0x04 and self.cmd in (0x03, 0x0B) and self.bus.mem_read:
             data = self.bus.mem_read(self.FLASH + self.addr, n)
             self.addr += n
@@ -919,7 +967,7 @@ class Dmac:
     TRIM = 1024
 
     def _trim(self) -> None:
-        """Dmac.transfers is a record for tools (compare.py, rzabus's DMAC_FAST_CHECK). Unless
+        """Dmac.transfers is a record for tools (c215check, rzabus's DMAC_FAST_CHECK). Unless
         IC705_KEEP_DMA=1 or IC705_C_DMAC_FAST_CHECK=1, only the last transfer is kept once there
         are TRIM: kept whole it grew every machine for as long as it ran (2026-12-18). Emptied in
         place: it stays the same list (rzabus checks its type)."""
@@ -948,6 +996,8 @@ class Dmac:
     def _pending_added(self) -> None:
         self.bus.gate_touch(self.PENDING_GATE)
 
+    never = ()            # channels whose external request never comes: started, they wait for ever
+
     def _ctrl(self, n: int, base: int, v: int) -> None:
         if v & 0x0A:                                     # CLREN / SWRST: a stream stops
             self.__dict__.setdefault("streams", {}).pop(n, None)
@@ -963,7 +1013,7 @@ class Dmac:
             self.bus._put(base + 0x24, 4, 0)
         if v & 0x60:                                     # CLREND (bit5) / CLRTC (bit6)
             self.bus._put(base + 0x24, 4, self.bus._get(base + 0x24, 4) & ~(v & 0x60))
-        if not v & 0x01 or self.bus.mem_read is None:   # SETEN
+        if not v & 0x01 or self.bus.mem_read is None or n in self.never:   # SETEN
             return
         src = self.bus._get(base + 0x00, 4)
         dst = self.bus._get(base + 0x04, 4)
@@ -999,7 +1049,7 @@ class Dmac:
             self.bus._put(base + 0x24, 4, 0x20)          # END
             self.bus.gic.raise_irq(41 + n)
             return
-        data = bytes(self.bus.mem_read(src, count))
+        data = bytes(self.bus.bus_read_bytes(src, count))
         if 0xFCFE3000 <= dst < 0xFCFE4000:              # a port register (PSR3 for the touch
             for i in range(0, count - 3, 4):            # A/D bit-bang, 0x2008CF64): fixed address,
                 self.bus.write(0, dst, 4, int.from_bytes(data[i:i + 4], "little"))   # 32-bit words
@@ -1133,13 +1183,13 @@ class Rspi:
     # ticks. RSPCK / SSL / next-access delays are left out. MIN_FRAME_TICKS was an emulator
     # floor (T-2): interrupts were taken only at the end of a slice, so a frame shorter than a
     # slice kept the receive interrupt (priority 0x18) pending at every slice end and the RTOS's
-    # SGI 0 (0xFE) never ran (service call queue overflow, notes/emulator.md 21). Since T-3 the
+    # SGI 0 (0xFE) never ran (service call queue overflow). Since T-3 the
     # front end looks again soon after an interrupt was taken (UnicornMachine.SHORT_SLICE), and
     # the floor is 0; the attribute stays for experiments.
     MIN_FRAME_TICKS = 0
     # Extra time for a 1-byte 0xFF poll that the peer answers with 0xFF
     # ("nothing to send"). The DV DSP driver polls RSPI0 back to back, one
-    # byte per receive interrupt (notes item 61); at 1,000 ticks per poll that
+    # byte per receive interrupt; at 1,000 ticks per poll that
     # was about half of all interrupts at the main screen. The real bus speed
     # is not known either way; a longer idle poll only delays the DSP's next
     # frame. Set per channel (Bus.ensure_models sets it for RSPI0).
@@ -1286,7 +1336,7 @@ class Vdc5:
 class Rgpvg:
     """OpenVG graphics processor (R-GPVG), a minimal stand-in inferred from
     the firmware's driver (0x2029Cxxx-0x2029Exxx); its registers are not in
-    the public RZ/A1H manual (notes/emulator.md). Base 0xE8100000:
+    the public RZ/A1H manual. Base 0xE8100000:
     +0x4000 command FIFO (words such as 0xA0000054, 0x09000000), +0x4014
     interrupt mask, +0x4018 status, +0x401C status clear (the interrupt
     handler 0x2029CA70 writes back what it read). The handler turns status
@@ -1430,6 +1480,8 @@ class Rgpvg:
         idst, idstr, w, h, bpp = image
         self._flash_source(idst, "image")
         rows = [self.bus.mem_read(idst + idstr * r, w * bpp) for r in range(h)]
+        cbus = self.bus.__dict__.get("_cbus")
+        lib = cbus.L if cbus is not None else None        # the C version: whole rows at a time
         if bpp == 1:
             # The pixel pipeline's program (registers from 0x8000, written after the kick like the paint)
             # starts with 0xD00201D2 when the image is the coverage of the paint colour: the boot logo's
@@ -1437,10 +1489,10 @@ class Rgpvg:
             # that step out (first word 0x61000092) and does not write the paint: grey levels as they are.
             paint = vg.paint_rgba(regs) if regs.get(0x8000) == 0xD00201D2 else None
             self.drawn = self.drawn + vg.draw_image(rows, lregs, base, stride, self.bus.mem_write, tw, th,
-                                                    rgba=paint, read=self.bus.mem_read)
+                                                    rgba=paint, read=self.bus.mem_read, lib=lib)
         else:
             self.drawn = self.drawn + vg.draw_image_argb(rows, lregs, base, stride, self.bus.mem_read,
-                                                         self.bus.mem_write, tw, th)
+                                                         self.bus.mem_write, tw, th, lib=lib)
 
     def _fifo(self, v: int) -> None:
         self.words += 1
@@ -1473,9 +1525,9 @@ class Rgpvg:
         w, h = (size >> 16) + 1, (size & 0xFFFF) + 1
         # 0x0818 = destination position x << 16 | y (GPU rows, bottom up)
         x, y = (pos >> 16) & 0xFFFF, pos & 0xFFFF
-        # 0x081C = source position, the same way: the IC-7300 draws its screen in the right half of a
-        # 960 x 552 surface and copies it from (480, 1) to (0, 0) and on to the display; its message
-        # window comes from (376, 273). The IC-705 leaves it 0 (its copies are unchanged).
+        # 0x081C = source position, the same way: the IC-7300 draws its screen in the
+        # right half of a 960 x 552 surface and copies it from (480, 1) to (0, 0) and on to the display;
+        # its message window comes from (376, 273). The IC-705 leaves it 0 (its copies are unchanged).
         spos = regs.get(0x081C, 0)
         sx, sy = (spos >> 16) & 0xFFFF, spos & 0xFFFF
         dst, dstr = regs.get(0x0010, 0), signed(regs.get(0x0014, 0))
@@ -1639,6 +1691,20 @@ class Scif:
             self.bus.gic.raise_irq(irq)
 
 
+# Standby request / acknowledge (RZ/A1H manual 55.2.21-55.2.24): STBREQ1 0xFCFE0030, STBREQ2 0xFCFE0034,
+# STBACK1 0xFCFE0040, STBACK2 0xFCFE0044. On the way to "off" the program sets STBREQ2 bit 0 and waits
+# for STBACK2 bit 0 (the IC-7300: 0x2007EC04-0x2007EC20; the IC-705: 0x2019B574). The modules here are always idle: each acknowledge
+# reads as its request.
+STB_PAIRS = ((0xFCFE0030, 0xFCFE0040), (0xFCFE0034, 0xFCFE0044))
+
+
+def _standby_acks(bus: "Bus") -> bool:
+    """STBACKn reads as its STBREQn (STB_PAIRS)."""
+    for req, ack in STB_PAIRS:
+        bus.on_read(ack, 1, lambda req=req: bus._get(req, 1))
+    return True
+
+
 class Ports:
     """General-purpose ports 0..11 (RZ/A1H manual, PORT).
     Pn 0xFCFE3000 + 4n (16-bit output latch), PSRn 0xFCFE3100 + 4n (32-bit:
@@ -1695,8 +1761,7 @@ class Ports:
         """P5_5 and P5_1 low: no transmit request. The transmit arbiter
         (0x20109514) turns P5_5 high (via 0x203E1B30+0x33B, 0x2011DE70) into
         request 0x400 and P5_1 high (0x203E1B30+0x33A, 0x201223B8) into 0x800;
-        with all pins high the radio asked to transmit from power-on
-        (notes/sd-and-audio.md). Which connector pins these are is not known."""
+        with all pins high the radio asked to transmit from power-on. Which connector pins these are is not known."""
         self.inputs[5] &= ~((1 << 5) | (1 << 1))
         self.ptt_idle_set = True
 
@@ -1861,7 +1926,7 @@ class Adc:
     (conversion end), bit13 ADST (start). A start completes at once: ADF=1,
     ADST=0. Channel values (0..1023) are inputs to the model; what each
     channel measures on the IC-705 is not known yet, so all start mid-scale,
-    except channels 4-6: resistor ladders of keys (notes item 69; ch4 -> key
+    except channels 4-6: resistor ladders of keys (ch4 -> key
     row 4 bits 0-3, ch5 -> bits 4-7, ch6 -> the microphone keys, row 3). Any
     band in between reads as a held key, so they idle at full scale."""
 

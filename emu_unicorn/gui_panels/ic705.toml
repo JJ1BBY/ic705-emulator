@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The IC-705's body for the emulator window (emu_unicorn/gui_body.py draws it).
+# Millimetres from the body's top left corner; box = [centre x, centre y, width, height].
+# Names and arrangement from the front panel section of the IC-705's instruction manual
+# (page 2-1); positions read by eye from its line figure and scaled to the body size in its
+# specifications, not measured on a radio. Nothing here is a picture, logo or font of Icom's.
+
+plates = [
+    { box = [91.1, 34.3, 125.5, 66.7], radius = 3.0, shade = "raised" },
+    { box = [80.7, 35.4, 100.1, 59.3], radius = 1.6, shade = "bezel" },
+    { box = [16.6, 35.2, 19.4, 7.2], radius = 1.8, shade = "well" },
+]
+
+decor = [
+    { kind = "slot", box = [174.4, 10.4, 36.4, 2.5] },
+    { kind = "slot", box = [174.4, 16.4, 36.4, 2.5] },
+    { kind = "slot", box = [174.4, 22.4, 36.4, 2.5] },
+    { kind = "slot", box = [174.4, 28.4, 36.4, 2.5] },
+    { kind = "slot", box = [174.4, 34.4, 36.4, 2.5] },
+]
+
+texts = [
+    { text = "TWIN PBT", at = [16.6, 9.5], size = 2.0 },
+    { text = "BK-IN", at = [11.5, 41.1], size = 2.0 },
+    { text = "DR", at = [21.0, 41.1], size = 1.7, tag = true },
+    { text = "AF/RF/SQL", at = [16.6, 54.4], size = 2.0 },
+    { text = "IC-705", at = [124.6, 3.5], size = 2.4 },
+    { text = "MULTI", at = [141.4, 8.1], size = 2.0 },
+    { text = "CLR", at = [149.3, 8.1], size = 1.7, tag = true },
+    { text = "TX/RX", at = [159.2, 39.4], size = 1.7 },
+    { text = "CHARGING", at = [188.5, 39.4], size = 1.7 },
+]
+
+lamps = [
+    { id = "power", box = [10.1, 35.1, 2.5, 3.0] },
+    { id = "rx", box = [158.9, 42.4, 6.0, 2.1] },
+    { id = "charging", box = [190.5, 42.4, 6.0, 2.1] },
+]
+
+keys = [
+    { id = "POWER", label = "POWER", shape = "rect", box = [19.8, 35.1, 11.5, 6.0] },
+    { id = "VOX/BK-IN", label = "VOX", shape = "rect", box = [11.5, 45.9, 8.8, 6.2] },
+    { id = "CALL/DR", label = "CALL", shape = "rect", box = [21.2, 45.9, 8.8, 6.2] },
+    { id = "RIT", label = "RIT\n/ΔTX", shape = "rect", box = [142.8, 34.8, 10.4, 6.2] },
+    { id = "XFC", label = "XFC", shape = "rect", box = [142.8, 43.4, 10.4, 6.0] },
+    { id = "M.PAD", label = "MPAD", shape = "rect", box = [142.8, 51.7, 10.4, 6.0] },
+    { id = "SCAN", label = "SCAN", shape = "rect", box = [142.8, 60.0, 10.4, 6.0] },
+    { id = "MENU", label = "MENU", shape = "rect", box = [47.1, 76.4, 13.8, 7.2] },
+    { id = "FUNCTION", label = "FUNCTION", shape = "rect", box = [63.7, 76.4, 13.8, 7.2] },
+    { id = "M.SCOPE", label = "M.SCOPE", shape = "rect", box = [80.5, 76.4, 13.8, 7.2] },
+    { id = "QUICK", label = "QUICK", shape = "rect", box = [97.1, 76.4, 13.8, 7.2] },
+    { id = "EXIT", label = "EXIT", shape = "rect", box = [113.5, 76.4, 13.8, 7.2] },
+    { id = "AUTOTUNE", label = "AUTOTUNE", sub = "RX>CS", shape = "rect", box = [138.6, 75.7, 10.8, 6.9] },
+    { id = "SPEECH/LOCK", label = "SPEECH", sub = "LOCK", shape = "rect", box = [150.6, 75.7, 10.8, 6.9] },
+]
+
+knobs = [
+    { id = "PBT", at = [16.6, 20.1], r = 7.8, style = "plain" },
+    { id = "AF", at = [16.6, 64.8], r = 7.8, style = "plain" },
+    { id = "MULTI", at = [142.8, 18.9], r = 7.8, style = "plain" },
+    { id = "MAIN", at = [174.4, 61.1], r = 19.6, style = "dial" },
+]
+
+[radio]
+id = "ic705"
+name = "IC-705"
+
+[body]
+size = [200, 83.5]
+radius_top = 6.0
+radius_bottom = 11.0
+colour = "#292b2e"
+
+[screen]
+at = [80.7, 35.3]          # the LCD's centre
+size = [95.0, 53.8]         # 4.3 inch, 480 x 272
+
+[window]
+files = "emu_gui"          # work/<files>.json, _eeprom.bin, _flash.bin, _sd.img
+card_folder = "IC-705"     # the radio's own folder on the SD card
+opening_pictures = "work/OpeningPicture"     # where to look first for them, when there is such a folder
+long_press = 1.0           # seconds (emulated) of the "Long press" mode
+off_ends_in_reset = true   # switched off, POWER wakes the chip by a reset (deep standby): a new machine with the old one's memories
+drawn_only = []            # keys joined to nothing: what starts a transmission
+images = { eeprom = "work/eeprom_after_init.bin", spi4 = "work/705J140/part_a.img" }   # used when not given
+outside = { heading = "HM-243:", keys = [["MIC ▲", "MIC UP"], ["MIC ▼", "MIC DN"], ["MIC A", "MIC A"], ["MIC B", "MIC B"]] }

@@ -111,6 +111,9 @@ def load(path: Path | None = None) -> ctypes.CDLL:
     L.rza_adc_stats.argtypes = [vp, ctypes.POINTER(ctypes.c_uint64)]
     L.rza_port_set_callbacks.argtypes = [vp, PORT_FN, I2C_FN]
     L.rza_i2c_changed.argtypes = [vp]
+    L.rza_i2c_flush.argtypes = [vp]
+    L.rza_i2c_lumps.argtypes = [vp, ctypes.c_int, ctypes.c_int]
+    L.rza_i2c_lumps.restype = vp
     L.rza_port_set_pd.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int64]
     L.rza_port_set_npd.argtypes = [vp, ctypes.c_int]
@@ -206,6 +209,8 @@ def load(path: Path | None = None) -> ctypes.CDLL:
     L.rza_sync_cmds.argtypes = [vp, ctypes.POINTER(u32)]
     L.rza_sync_cmds.restype = ctypes.c_void_p
     L.rza_sync_clear.argtypes = [vp]
+    L.rza_phy_ptr.argtypes = [vp]
+    L.rza_phy_ptr.restype = ctypes.c_void_p
     L.rza_scif_config.restype = ctypes.c_int
     L.rza_scal_ptr.argtypes = [vp]
     L.rza_scal_ptr.restype = ctypes.c_void_p
@@ -259,6 +264,10 @@ def load(path: Path | None = None) -> ctypes.CDLL:
     L.rza_gic_trace_add.argtypes = [vp, ctypes.c_int64, ctypes.c_int, u32]
     L.rza_gic_trace_clear.argtypes = [vp]
     L.rza_seen_clear.argtypes = [vp]
+    for f in (L.rza_row_argb, L.rza_row_grey):
+        f.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+                      ctypes.c_int]
+        f.restype = ctypes.c_int
     return L
 
 
@@ -1096,7 +1105,7 @@ def _make_port_classes():
 
 def _make_dma_classes():
     from .machine import Dmac, _new_dmac
-    from .ssif import Ssif, _new_ssif
+    from .ssif import Ssif
 
     class CDmac(Dmac):
         """Dmac whose continuous streams (update) run in C (C-2.3). `streams` in __dict__ is brought up to
@@ -1204,7 +1213,8 @@ def _make_dma_classes():
             self.bus._cbus._tx_flush()
             d = dict(self.__dict__)
             d["sources"] = dict(d["sources"])
-            return (_new_ssif, (), dict(sorted(d.items())))
+            py = getattr(self.bus._cbus, "_ssif_py", Ssif)          # the board's own class (board.py Ssif16)
+            return (py.__reduce__(py.__new__(py))[0], (), dict(sorted(d.items())))
 
     return CDmac, CSsif
 
@@ -1280,6 +1290,10 @@ def sync_class(cls):
                 d["log"].extend([cb.sy_default] * int(a[SY_NLOG]))
             if n.value or a[SY_NLOG]:
                 cb.L.rza_sync_clear(cb.c)
+
+        def compare_state(self) -> dict:
+            self._drain()
+            return {k: self.__dict__[k] for k in ("prev", "seen", "log", "commands")}
 
         def _need(self) -> None:
             cb = self.__dict__.get("_cb")
@@ -1592,6 +1606,10 @@ def _make_dsp_class():
                 cb._dsp_checked("update", None)
             else:
                 cb.L.rza_dsp_update(cb.c)
+
+        def versions_are(self, dsp: str, fpga: str) -> None:
+            super().versions_are(dsp, fpga)
+            self.bus._cbus._dsp_versions(self.VERSIONS)
 
         def compare_state(self) -> dict:
             cb = self.bus._cbus
@@ -1945,7 +1963,7 @@ class CBus:
         self.logs_dirty = False
         self.lazy_logs = os.environ.get("IC705_C_LAZY_LOGS", "1") != "0"   # C-2.12 (CTicksBus.log / seen)
         self._attach_gic(bus)
-        if not isinstance(type(bus).__dict__.get("seen"), property):
+        if not isinstance(getattr(type(bus), "seen", None), property):    # (inherited by another radio's class)
             self.lazy_logs = False                     # the C GIC is off: bus is a plain Bus, sync every run
         parts = getattr(bus, "c_parts", None)
         if parts is None:                              # the IC-705's machine.Bus
@@ -2065,7 +2083,7 @@ class CBus:
         chans = [j for j, r in enumerate(bus.rspi)
                  if getattr(r.__dict__.get("peer"), "__self__", None) is p
                  and getattr(r.__dict__.get("peer"), "__name__", None) == "byte"]
-        vers = getattr(p, "VERSIONS", {})
+        vers = p.VERSIONS or {}
         ok_vers = isinstance(vers, dict) and all(
             isinstance(k, tuple) and len(k) == 2 and k[0] in (0, 1, 2) and k[1] in (0, 1)
             and isinstance(v, bytes) and len(v) >= 4 for k, v in vers.items())
@@ -2080,15 +2098,9 @@ class CBus:
                 or type(d["booting"]) is not bool or type(d["ready_at"]) is not int
                 or not isinstance(p.DIGITS, int) or not isinstance(p.REPLY_DELAY, int) or not isinstance(p.TINT, int)):
             return
-        a, by = self.dv_arr, self.dv_bytes
+        a = self.dv_arr
         a[DV_DELAY], a[DV_DIGITS], a[DV_TINT] = p.REPLY_DELAY, p.DIGITS, p.TINT
-        mask = 0
-        for (comp, half), v in vers.items():
-            k = comp * 2 + half
-            for i in range(4):
-                by[8 + 4 * k + i] = v[i]
-            mask |= 1 << k
-        a[DV_VMASK] = mask
+        self._dsp_versions(vers)
         for name in DSP_FIELDS:
             dsp_set(self, name, d[name])
         p.__class__ = CDsp
@@ -2098,6 +2110,15 @@ class CBus:
         a[DV_CH] = -1 if self.dsp_check else chans[0]
         a[DV_ON] = 1
         self._port_masks()                               # P7_6 kept in C
+
+    def _dsp_versions(self, versions: dict) -> None:
+        by, mask = self.dv_bytes, 0
+        for (comp, half), v in versions.items():
+            k = comp * 2 + half
+            for i in range(4):
+                by[8 + 4 * k + i] = v[i]
+            mask |= 1 << k
+        self.dv_arr[DV_VMASK] = mask
 
     def _attach_hs(self, bus) -> None:
         """C-2.13 stage 2: peers.PanelHandshake (P7_11 / P7_9) moves into C with the panel: low, frames_at,
@@ -2534,8 +2555,9 @@ class CBus:
         for ch, f in d["sources"].items():
             if isinstance(ch, int) and 0 <= ch < 6 and f:
                 mask |= 1 << ch
-        rate = float(d["rate"]) * getattr(self, "_ssif_fb", 8) / 8
-        self.L.rza_dma_config(self.c, mask, rate, max(0, int(d["sink_limit"])), int(self.dma_check))
+        slots = getattr(self, "_ssif_fb", 8) // 8
+        rate = float(d["rate"]) * slots
+        self.L.rza_dma_config(self.c, mask, rate, max(0, int(d["sink_limit"])) * slots, int(self.dma_check))
 
     def _dma_push(self) -> None:
         """`streams` (Python) -> C, in its order."""
@@ -2646,13 +2668,14 @@ class CBus:
             return
         d = self.bus.ssif.__dict__
         sinks, lim = d["sinks"], d["sink_limit"]
+        slots = getattr(self, "_ssif_fb", 8) // 8       # 16-byte frames: C keeps both halves, a sink the first
         for ch in list(order[:k]):
             m = n[ch]
             sink = sinks.setdefault(ch, [])
             if m:
                 buf = (ctypes.c_uint8 * (8 * m))()
                 L.rza_tx_take(c, ch, buf)
-                sink.extend((x >> 8, y >> 8) for x, y in struct.iter_unpack("<ii", bytes(buf)))
+                sink.extend([(x >> 8, y >> 8) for x, y in struct.iter_unpack("<ii", bytes(buf))][::slots])
             if len(sink) > lim:
                 del sink[:len(sink) - lim]
         L.rza_tx_clear(c)
@@ -2721,10 +2744,10 @@ class CBus:
         def quiet_dspver():
             return 0 if bus.dspver.pending else INF
 
-        def quiet_panel():
+        def quiet_panel(p=None):
             """PanelLink.update does nothing until: a CPU access of its SCIF or of port 5 (a window or
             line change), the next periodic report, or the answer to an open window (C-2.2-14)."""
-            p = bus.panel
+            p = bus.panel if p is None else p
             q = getattr(p, "quiet", None)
             if q is not None:                             # another link model (emu_unicorn/sublink.py): its own
                 return q()
@@ -2773,7 +2796,7 @@ class CBus:
             # the quiet times of the chip's own models, for another radio's plan (3-3)
             from types import SimpleNamespace
             self.quiet = SimpleNamespace(INF=INF, riic=quiet_riic, dmac=quiet_dmac, dmac_update=quiet_dmac_update,
-                                         vdc5=quiet_vdc5, gpu=quiet_gpu, sdhi=quiet_sdhi)
+                                         vdc5=quiet_vdc5, gpu=quiet_gpu, sdhi=quiet_sdhi, panel=quiet_panel)
             # another radio's wiring (3-1): its update() calls in its _advance_rest order, through the same
             # gated / ungated entries; it returns the mask of gates whose update and quiet time are in C
             self.pre = 0
@@ -2802,6 +2825,20 @@ class CBus:
             L.rza_gate_set_split(self.c, plan[k][3], int(gate_check))
             L.rza_gate_set_split2(self.c, plan[k2][3])
             L.rza_gate_set_pre(self.c, self.pre)
+
+    def link_gates(self) -> int:
+        """For another radio's plan (tools/rza1h/board.py): the mask of the gates whose panel link and handshake
+        run in C, once their gates are named "panel" and "panel_hs"."""
+        mask = 0
+        if self.gate_check:
+            return 0
+        if getattr(self, "_panel", None) is not None and not self.panel_check:
+            self.pn_arr[PN_GATE] = g = self._gate_names.index("panel")
+            mask |= 1 << g
+        if getattr(self, "_hs", None) is not None and not self.hs_check:
+            self.hs_arr[HS_GATE] = g = self._gate_names.index("panel_hs")
+            mask |= 1 << g
+        return mask
 
     def _ic705_plan(self, bus, gated, ungated, quiet_riic, quiet_dmac, quiet_dmac_update, quiet_vdc5, quiet_gpu,
                     quiet_dspver, quiet_panel, quiet_panel_hs, quiet_sdhi, quiet_gps, quiet_subcpu, gate_check) -> int:
@@ -2905,7 +2942,7 @@ class CBus:
             cells = [getattr(c_, "cell_contents", None) for c_ in (getattr(fn, "__closure__", None) or ())]
             co = getattr(fn, "__code__", None)
             return co is not None and cells == [s] and co.co_names == ("flags",) and off in co.co_consts
-        if set(rd) != {lo + 0x1C, lo + 0x1E} or not all(flags_hook(rd[lo + o], o) for o in (0x1C, 0x1E)) \
+        if rd and (set(rd) != {lo + 0x1C, lo + 0x1E} or not all(flags_hook(rd[lo + o], o) for o in (0x1C, 0x1E))) \
                 or not srd <= {lo + 0x30}:
             return
         self.L.rza_gate_read_range(self.c, g, lo + 0x30, lo + 0x34)
@@ -3085,6 +3122,17 @@ class CBus:
         self._sy = sy
         self._sig = None
 
+    def _attach_phy(self, phy) -> None:
+        """The Ethernet PHY (ether.Phy) moves into C: its state and the two hooks of PIR."""
+        from .ether import PH_LEN, PH_ON
+        st = phy.state()
+        self.ph_arr = (ctypes.c_int64 * PH_LEN).from_address(self.L.rza_phy_ptr(self.c))
+        self.ph_arr[:] = st
+        self.ph_arr[PH_ON] = 1
+        phy._cb = self
+        self._phy = phy
+        self._sig = None
+
     def _peer(self, ch: int, byte: int) -> int:
         try:
             fn = self.bus.rspi[ch].__dict__["peer"]
@@ -3160,8 +3208,16 @@ class CBus:
         if self.port_check:
             self._shadow = {"out": list(self.p_arr[1]), "pm": list(self.p_arr[2]),
                             "i2c": {k: getattr(self._i2c, k) for k in I2C_FIELDS} if self._i2c else None}
+        if self._i2c is not None:                         # the target's data bytes in lumps (rzabus.c, i2c_call)
+            on = not self.port_check
+            self._i2c_lump = [(ctypes.c_uint8 * 256).from_address(L.rza_i2c_lumps(c, k, on)) for k in (0, 1)]
+            self._i2c.targets.before = self.i2c_flush if on else None
         self._ports_on = True
         self._port_masks()
+
+    def i2c_flush(self) -> None:
+        """The data bytes the C I2C peer still holds go to the Python target."""
+        self.L.rza_i2c_flush(self.c)
 
     def _port_masks(self) -> None:
         if not getattr(self, "_ports_on", False):
@@ -3310,13 +3366,23 @@ class CBus:
         try:
             t = self._i2c.targets
             if op == 0:
-                r = 1 if t.start(byte) else 0
+                r = 1 if t._start(byte) else 0
             elif op == 1:
-                r = 1 if t.write(byte) else 0
+                r = 1 if t._write(byte) else 0
             elif op == 2:
-                r = t.read()
+                r = t._read()
+            elif op == 4:
+                data = t.peek(byte)
+                ctypes.memmove(self._i2c_lump[0], data, len(data))
+                r = len(data)
+            elif op == 5:
+                t.write_lump(bytes(self._i2c_lump[1][:byte]))
+                r = 0
+            elif op == 6:
+                t.read_lump(byte)
+                r = 0
             else:
-                t.end()
+                t._end()
                 r = 0
             if self.port_check:
                 self._i2c_rec.append((op, byte, r))
@@ -3466,6 +3532,9 @@ class CBus:
             h = b.write_hooks.get(a)
             if h is not None and getattr(h[1], "__self__", None) is sy and getattr(h[1], "__name__", "") == "_scr":
                 trows[("W", a)] = (2, 10, 0)
+        if self.__dict__.get("_phy") is not None:
+            from .ether import PIR
+            trows[("R", PIR)] = trows[("W", PIR)] = (4, 11, 0)        # the PHY by hand (ether.Phy)
         self.L.rza_dmac_config(self.c, int(dm == 2))
 
         def rows(hooks, kind):

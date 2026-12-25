@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The sub-CPU emulator in C (subfast.c + the peripheral models tools/stm32l0/c/stm32l0.c, MIT;
-notes/sub-cpu-in-tools.md 3.2, 3.6, 3.8). Built on first use with zig, like cexc.dll.
+"""The sub-CPU emulator in C (subfast.c + the peripheral models tools/stm32l0/c/stm32l0.c, MIT). Built on first use with zig, like cexc.dll.
 emu_unicorn/subcpu.py and emu_unicorn/sublink.py use it unless IC705_SUB_C is "0"."""
 from __future__ import annotations
 

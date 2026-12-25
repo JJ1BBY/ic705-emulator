@@ -1,20 +1,19 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
-# Unicorn 2.1.4 patches (C-2.2-12, C-2.2-13, C-2.4, C-2.5, C-2.9, C-2.10)
+# Unicorn 2.1.4 patches
 
-`emu_unicorn` uses the patched Unicorn (patches 0002 + 0003 + 0004 + 0005 + 0006 + 0007 below, built by hand
-into `work/unicorn/patched/unicorn.dll`) when that file exists, otherwise the `unicorn` package from PyPI
-(2.1.4) with a one-line note on stderr: the emulated machine behaves the same, only slower, **except the VFP
-registers of the RTOS threads** (0007, MODEL_VERSION 15: without it a VFP instruction never traps, so the
-RTOS never saves a thread's d0-d31 and all threads share them) (stores to RAM
-are about 10 times faster in the patched one; main screen -24 %, boot -12 %, C-2.2-12; and 0004 stops
-the TLB flush on every task switch, main screen -10 %, boot -12 %, C-2.4; 0005 counts `count=` in the
-translated code, C-2.5; 0006 drops the stop check after every load and store, main screen and boot about
--12 %, C-2.9; 0007 makes a VFP instruction UNDEF while CPACR denies it, C-2.10). Choice:
+`emu_unicorn` uses the patched Unicorn (patches 0002 to 0009 below, built by hand into
+`work/unicorn/patched/unicorn.dll`); a git worktree without one uses the main checkout's. When there is none, the
+`unicorn` package from PyPI (2.1.4) is used, and says so: one notice on stderr, and in the window for as long as it is
+open. With it the emulated machine is several times slower, and **its calculations can be wrong**: a VFP instruction
+never traps there, so the RTOS never saves a thread's d0-d31 and all threads share them (0007). What the patches do:
+stores to RAM about 10 times faster (0002); no TLB flush on every task switch (0004); `count=` counted in the translated
+code (0005) and once per block (0008); no stop check after every load and store (0006); a VFP instruction is UNDEF while
+CPACR denies it (0007); less work between the blocks (0009). Choice:
 
-* `IC705_UNICORN=pip`: the PyPI version, no note.
-* `IC705_UNICORN=patched`: the patched version is required (an error if it is missing).
+* `IC705_UNICORN=pip`: the PyPI version, asked for by name (no notice on stderr).
+* `IC705_UNICORN=patched`: the patched version; without it an error.
 * `LIBUNICORN_PATH=<dir>`: an explicit directory of a `unicorn.dll`; wins over both.
-* `IC705_UNICORN_DIR=<dir>`: where to look for the patched one (for tests).
+* `IC705_UNICORN_DIR=<dir>`: the patched one's folder, and no other place; without it an error.
 
 See `emu_unicorn/unicorn_select.py` (it runs when `emu_unicorn` is imported, before `unicorn` is). The
 Python binding looks in `LIBUNICORN_PATH` first; `emu_unicorn/cfast/*.c` use whatever `unicorn.dll` the
@@ -26,7 +25,7 @@ GPL-2.0-only. The Unicorn source tree and the built DLLs are **not** in Git (`wo
 1. `git clone --depth 1 --branch 2.1.4 https://github.com/unicorn-engine/unicorn.git work/unicorn/src`
    (commit 8028ec436f2d9376525352dd38ed9ed6b9f6be10).
 2. In `work/unicorn/src`, apply the patches (the clone has CRLF line ends on Windows):
-   `git apply --ignore-whitespace <repo>/emu_unicorn/unicorn-patches/0002-*.patch <repo>/emu_unicorn/unicorn-patches/0003-*.patch <repo>/emu_unicorn/unicorn-patches/0004-*.patch <repo>/emu_unicorn/unicorn-patches/0005-*.patch <repo>/emu_unicorn/unicorn-patches/0006-*.patch <repo>/emu_unicorn/unicorn-patches/0007-*.patch` (and, for C-2.16 stage B, `0008-*.patch` after them)
+   `git apply --ignore-whitespace <repo>/emu_unicorn/unicorn-patches/0002-*.patch <repo>/emu_unicorn/unicorn-patches/0003-*.patch <repo>/emu_unicorn/unicorn-patches/0004-*.patch <repo>/emu_unicorn/unicorn-patches/0005-*.patch <repo>/emu_unicorn/unicorn-patches/0006-*.patch <repo>/emu_unicorn/unicorn-patches/0007-*.patch` and then, in this order, `0008-*.patch` and `0009-*.patch`
 3. Copy `emu_unicorn/unicorn-patches/build.bat` to `work/unicorn/build.bat` and run
    `work\unicorn\build.bat patched` (needs Visual Studio 2022 with the C++ tools; its CMake and Ninja are
    used). The output is `work\unicorn\patched\unicorn.dll` (ARM only, 0.9 MB). A "failed to create
@@ -37,7 +36,7 @@ GPL-2.0-only. The Unicorn source tree and the built DLLs are **not** in Git (`wo
    in it have other lengths) and that ran about 25 % slower on the main screen (C-2.4). If the DLL in
    `patched` is in use (an emulator is running), the link fails (LNK1104): build into another folder
    and copy `unicorn.dll` when it is free.
-4. Check: `python -m unittest emu_unicorn.test_unicorn_patch emu_unicorn.test_vfp_lazy` (also run by
+4. Check: `python -m unittest emu_unicorn.test_unicorn_patch emu_unicorn.test_vfp_lazy emu_unicorn.test_page_links` (also run by
    `python -m unittest discover -s emu_unicorn -t .`). `test_vfp_lazy` fails (2 of its 3 tests) with a
    DLL built before 0007: when a patch is added, every working tree's `work/unicorn/patched` has to be
    built again (it is not in Git).
@@ -88,6 +87,7 @@ any kind is installed (`uc_mem_hook_installed`: also `UNMAPPED` and `READ_PROT`,
 | `0005-count-compiled-into-the-translated-code.patch` | `uc_emu_start(count=n)` without a helper call per instruction (C-2.5): when no other `UC_HOOK_CODE` hook exists (ARM), each instruction's translation reads, decrements and writes back a counter in `uc_struct` and calls a helper only when it goes below 0. Stops at the same instruction as Unicorn's count hook. See below. |
 | `0006-stop-taken-in-the-slow-path-not-after-every-access.patch` | no `helper_check_exit_request` call after every load and store (C-2.9): a stop requested during an access (an MMIO callback, a memory hook) is taken at the end of the slow-path access, back at the start of the instruction. Applied after 0005. See below. |
 | `0008-count-per-block.patch` | the count of `count=` taken once per translated block, with the same stops as 0005 (C-2.16): see below. Applied after 0007. |
+| `0009-fewer-block-lookups.patch` | less work between the translated blocks: the stop test inline, a better jump cache, jumps to another page linked, a larger TLB. Applied after 0008. See below. |
 | `c24-stats-counters.py`, `c24-contextidr-asid-only.py` | measurement only (C-2.4): counters in the softmmu slow path (on a copy of the source), and the experiment form of 0004. |
 | `0003-flush-translated-blocks-when-a-memory-hook-is-added.patch` | `uc_hook_add` drops the translated blocks when a `UC_HOOK_MEM_READ` / `READ_AFTER` / `WRITE` hook is added (C-2.2-13). Needed with 0002: blocks translated before the hook have the fast path compiled in and would not call it (found by `test_unicorn_patch.MemWriteHookOnFirmware`: 17 366 of 708 275 stores seen). |
 
@@ -256,3 +256,35 @@ and an invalid section descriptor; no mid-block exit loses its instruction, `tes
 without 0008). With a `UC_HOOK_INTR` hook Unicorn does not enter the exception (the emulator's `cexc.c` does),
 so the test's hook steps over the aborted load. Effect in the original project: the emulator about 15-17 %
 faster than with 0002-0007.
+
+## Patch 0009
+
+`0009-fewer-block-lookups.patch` (2026-12-25, for the IC-9700's speed; applied after 0008). Sampling the
+instruction pointer on the main screen of the IC-9700 showed 56 % of the time in `unicorn.dll`, two functions
+of it called at every block taking 35 %: `helper_check_exit_request` (18 %) and `helper_lookup_tb_ptr` (17 %).
+The same two were at the top on the IC-7300. What a block does, and where a slice stops, do not change.
+
+* **The stop test at the start of a block** (`gen_tb_start`) is in the translated code (a load of
+  `icount_decr` and a branch); the helper is called only when a stop is asked for. `count_tb = NULL` (0008) is
+  left out where the block's own count writes it a moment later. Not for the targets with a delay slot.
+* **The jump cache** (address to block): QEMU's hash keeps a page's blocks together so that a page flush
+  clears a part. On the IC-9700 a fifth of the 4.15 million lookups per emulated second missed, nine of ten
+  of them because another address held the entry, without a single flush. Now a multiplicative hash over 8,192
+  entries (4,096 before), two per address: 856,000 misses per second became 175,000. A page flush clears it all.
+* **Jumps to another page are linked** like those inside a page. 42 % of the lookups were jumps to a fixed
+  address in another page, which QEMU looks up every time because the mapping may change. It cannot change
+  without a TLB flush, and the jump cache the lookup reads is valid until the same flush. The links are noted
+  (`uc_page_link_add`) and all taken back at a flush (`uc_page_links_drop`). The three radios flush 11
+  times in the first second after power-on, and not again on the main screen.
+* **The link words in 64 bits:** on Windows, Unicorn wrote `jmp_dest` (a pointer) through `long *`, 32 bits.
+* **The TLB starts with 1,024 entries** (256 before) and does not get smaller: QEMU resizes it only at a flush.
+* **The end address of `uc_emu_start`** was looked up in the page tables and its blocks invalidated after every
+  call (60,000 per emulated second). Now not when it is the address done last and no block was translated up
+  to an end address since.
+
+Checks: `test_page_links.py` (the mapping of a linked function changes with TLBIALL and TLBIMVA, its code or its
+caller's code is overwritten; slices of 7, 100 and 100,000 instructions; it fails with a DLL that does not take
+the links back, and passes with the PyPI library), `test_count_exact` (same output as 0008's DLL),
+`test_unicorn_patch`, `test_vfp_lazy`; `compare` on the three radios (4e8 instructions with the panel used, 21
+cuts) and the first 8 s after power-on (RAM and registers every 0.25 s): the same as 0008's DLL.
+Speed on the development PC, against 0008's DLL: about 1.4 times faster on all three radios.

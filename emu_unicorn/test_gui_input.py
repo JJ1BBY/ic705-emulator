@@ -11,7 +11,8 @@ import tkinter as tk
 import unittest
 from types import SimpleNamespace
 
-from emu_unicorn import gui
+from emu_unicorn import gui, radio
+from emu_unicorn.gui_firmware import board_of
 
 P0 = gui.P0_HZ
 SLICE = int(0.005 * P0)                 # about one Emulator slice (2e6 instructions) of bus ticks
@@ -31,7 +32,15 @@ class FakeEmu:
                                     release_keys=lambda: self.log.append((bus.ticks, "kup", None)))
         bus.adc = SimpleNamespace(values={})
         bus.ports = SimpleNamespace(inputs={3: 0xFFFF})
-        self.m = SimpleNamespace(bus=bus)
+        self.board = board_of("ic705")
+        self.r = radio.Radio(self.board.spec, SimpleNamespace(bus=bus))
+
+    @property
+    def m(self):
+        return self.r.m if self.r is not None else None
+
+    def takes_keys(self):
+        return True
 
     def do(self, fn):
         self.actions.append(fn)
@@ -59,10 +68,9 @@ class FakeEmu:
 
 def window(emu, long_press=False):
     w = object.__new__(gui.Window)
-    w.emu, w.scale = emu, 1
+    w.emu, w.body = emu, SimpleNamespace(scale=1)
     w.long = SimpleNamespace(get=lambda: long_press)
-    w.touches = gui.InputQueue(emu, gui.TOUCH_HOLD, gui.TOUCH_GAP, gui._touch_down, gui._touch_up, gui._touch_down)
-    w.keys = gui.InputQueue(emu, gui.KEY_HOLD, gui.KEY_GAP, gui._key_down, gui._key_up)
+    w.touches, w.key_presses = gui.input_queues(emu, emu.board)
     return w
 
 
@@ -140,16 +148,16 @@ class InputQueueTests(unittest.TestCase):
         w.untouch(ev(tk.EventType.ButtonRelease))
         emu.run(3.0)
         (d, u, _), = presses(emu.log)
-        self.assertGreaterEqual(u - d, int(gui.LONG_PRESS * P0))
+        self.assertGreaterEqual(u - d, int(emu.board.long_press * P0))
 
     def test_keys_and_knob_pushes(self):
         """Key presses (and a knob's push, which is a key) the same way: KEY_HOLD, KEY_GAP."""
         emu = FakeEmu()
         w = window(emu)
         for i in range(20):
-            w.press("key", (0, 1))
+            w.press("push", "MULTI")
             emu.run(0.05)
-            w.release("key", (0, 1))
+            w.release("push", "MULTI")
             emu.run(0.05)
         emu.run(10.0)
         self.check(presses(emu.log, "kdown", "kup"), 20, gui.KEY_HOLD, gui.KEY_GAP)
@@ -161,10 +169,42 @@ class InputQueueTests(unittest.TestCase):
             w.touch(ev(tk.EventType.ButtonPress))
             w.untouch(ev(tk.EventType.ButtonRelease))
         emu.slice()
-        emu.m = None                    # switched off with clicks waiting
+        old, emu.r = emu.r, None        # switched off with clicks waiting
         emu.run(1.0)
         w.touches._tick()               # the queue's next look: it forgets them, no error
         self.assertEqual((w.touches.q, w.touches.cur), ([], None))
+        w.touch(ev(tk.EventType.ButtonPress))       # a click while it is off is not kept for later
+        w.untouch(ev(tk.EventType.ButtonRelease))
+        emu.slice()
+        while emu.actions:
+            emu.actions.pop(0)()
+        self.assertEqual(w.touches.q, [])
+        emu.r, emu.timed = old, []
+        n = len(emu.log)
+        emu.run(1.0)
+        self.assertEqual(len(emu.log), n)
+
+    def test_a_new_machine_gets_only_its_own_presses(self):
+        """Reset, or another firmware, with presses waiting: Emulator drops what was due, and the queue
+        must not wait for it (keys would be dead) nor hand the old presses on."""
+        emu = FakeEmu()
+        w = window(emu)
+        for i in range(3):
+            w.press("key", ("VOX/BK-IN", "CALL/DR", "MENU")[i])
+            w.release("key", "")
+        emu.slice()
+        first, new = emu.log, FakeEmu()
+        emu.r, emu.timed, emu.log = new.r, [], new.log
+        emu.run(1.0)
+        self.assertEqual(emu.log, [])
+        w.press("key", "QUICK")
+        w.release("key", "QUICK")
+        emu.run(1.0)
+        self.assertEqual([g[2] for g in presses(emu.log, "kdown", "kup")], [(1, 1)])
+        emu.board = object()            # another radio: this window's queue is not for it
+        w.press("key", "EXIT")
+        emu.run(1.0)
+        self.assertEqual(len(emu.log), 2)
 
 
 if __name__ == "__main__":

@@ -7,16 +7,23 @@
     length = (hi & 0x0F) + 3   (3..18 bytes)
 
 The encoder is the classic binary-tree longest-match LZSS encoder (the well-known 1989
-public-domain algorithm), written from the algorithm's description. Python only: the IC-7300
+public-domain algorithm), written from the algorithm's description. In Python the IC-7300
 program (about 3.7 MB) decodes in about a second and encodes in well under a minute.
 """
 
 from __future__ import annotations
 
+import importlib.util
+
 N = 4096
 F = 18
 THRESHOLD = 2
 NIL = N
+
+# a copy of this repository may have the same LZSS in a compiled language (fast.py: decode, encode; the same bytes)
+fast = None
+if importlib.util.find_spec(__package__ + ".fast"):
+    from . import fast
 
 
 def decode(src: bytes, out_len: int) -> tuple[bytes, int]:
@@ -25,11 +32,11 @@ def decode(src: bytes, out_len: int) -> tuple[bytes, int]:
         # a length field of a damaged file: no stream gives more than F bytes for
         # 2 of its own, so nothing is allocated for it
         raise ValueError(f"LZSS stream of {len(src)} bytes cannot hold {out_len} bytes")
-    return decode_py(src, out_len)
+    return fast.decode(src, out_len) if fast else decode_py(src, out_len)
 
 
 def encode(data: bytes) -> bytes:
-    return encode_py(data)
+    return fast.encode(data) if fast else encode_py(data)
 
 
 def decode_py(src: bytes, out_len: int) -> tuple[bytes, int]:

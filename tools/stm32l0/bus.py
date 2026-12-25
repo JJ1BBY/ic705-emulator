@@ -1,8 +1,8 @@
-"""Peripheral models of the STM32L051R8 for the IC-705 sub-CPU firmware (standard library only).
+"""Peripheral models of the STM32L051R8 for the IC-705 sub-CPU firmware (MIT, standard library only).
 
 Register offsets and bit names follow ST's public reference manual for the STM32L0x1
 (RM0377) and the Cortex-M0+ generic user guide; only what the firmware 1.20-E00 uses
-is modelled, and only as far as its code needs (notes/sub-cpu-emulator.md). The CPU is
+is modelled, and only as far as its code needs. The CPU is
 outside this file: emu_unicorn/subcpu.py calls read()/write() for MMIO, advance() with
 the cycles run, and asks pending_irq() between slices.
 
@@ -110,7 +110,7 @@ class Gpio:
 
     # The input data register is kept (_idr) and worked out again only when something it depends on
     # changes (a register write, set_input): the firmware reads it in its main loop tens of thousands
-    # of times a second (notes/sub-cpu-in-tools.md). Same values as working it out pin by pin.
+    # of times a second. Same values as working it out pin by pin.
     def _recalc(self) -> int:
         out = hi = em = ev = 0
         for p in range(16):

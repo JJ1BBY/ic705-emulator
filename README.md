@@ -1,4 +1,4 @@
-# IC-705 / IC-7300 firmware emulator (unofficial)
+# IC-705 / IC-7300 / IC-9700 firmware emulator (unofficial)
 
 [日本語](README.ja.md)
 
@@ -6,32 +6,33 @@ A PC emulator that boots the **stock firmware of the Icom IC-705** on a model of
 (Renesas RZ/A1H, Arm Cortex-A9) and of the chips around it. It shows the radio's screen in a window,
 takes touches and key presses, and can be driven from scripts and tests. **It has no receiver, no
 transmitter, no Bluetooth, no Wi-Fi and no USB, and the GPS is only a stand-in that reports the time
-and position you type in**: see the table in [section 8](#8-what-is-emulated-and-what-is-not). **It also runs the IC-7300's stock
-firmware** ([section 12](#12-ic-7300)).
+and position you type in**: see the table in [section 8](#8-what-is-emulated-and-what-is-not). **It also runs the stock firmware
+of the IC-7300 and the IC-9700** (sections [12](#12-ic-7300) and [13](#13-ic-9700)).
 
 **This is not an Icom product.** It is not made, endorsed or supported by Icom Inc. "Icom",
-"IC-705" and "IC-7300" are trademarks of Icom Inc.; they are used here only to say which radios'
+"IC-705", "IC-7300" and "IC-9700" are trademarks of Icom Inc.; they are used here only to say which radios'
 firmware this emulator runs. See [NOTICE.md](NOTICE.md).
 
 > **No firmware is included.** Nothing in this repository is copied from Icom's firmware, manuals or
 > other files, and nothing made from the firmware (flash images, EEPROM images, snapshots,
 > screenshots) should be committed or shared.
 
-> **For the IC-705 the emulator reads flash images, not update files.** Icom's IC-705 firmware update files (`.dat`) are obfuscated and do not run in this emulator as they
+> **For the IC-705 and the IC-9700 the emulator reads flash images, not update files.** Icom's IC-705 and IC-9700 firmware update files (`.dat`) are obfuscated and do not run in this emulator as they
 > are. What the emulator reads are the flash images after the obfuscation has been removed. Prepare
 > the images yourself, from an update file you obtained yourself. How to remove the obfuscation, and
 > any tool for it, are outside the scope of this project: they are not in this repository, and
 > questions about them will not be answered. Do not write or attach such methods, the firmware, or
 > anything made from it in Issues or Pull Requests; they will be deleted.
 
-> **The IC-7300 update file is not obfuscated.** The emulator reads an IC-7300 update file you
-> obtained yourself from Icom as it is, or makes it into a flash image with `tools/ic7300dat`
+> **The IC-7300 update file is not obfuscated.** The window reads an IC-7300 update file you
+> obtained yourself from Icom as it is; `tools/ic7300dat` makes it into a flash image
 > (section 12). Nothing in this repository downloads update files, and no part of the firmware is in it.
 
 ## 1. What you have to provide
 
 Read this section first: the emulator does nothing without these. Sections 1 to 11 are about the
-IC-705; for the IC-7300 see section 12. The file names below are the ones the
+IC-705; for the IC-7300 see section 12, for the IC-9700 section 13 (installing in section 2, the window in
+section 5 and the faster Unicorn in section 6 are the same for all three). The file names below are the ones the
 commands of this README use for Japanese 1.40; for another version use names of your own (for example
 `work/705E141.flash.bin`) and give them to the commands.
 
@@ -50,16 +51,15 @@ commands of this README use for Japanese 1.40; for another version use names of 
 | Firmware | Status |
 | --- | --- |
 | Japanese version 1.40 | **Verified**: boots to the main screen, frequency display, menus, SD card, GPS, audio paths (section 8). All development and tests used this version. |
-| Export (English) version 1.41 | **Boots to the main screen** (checked on 2026-12-06): the first boot (section 4, with its own images) initialises the EEPROM, and `bootcheck` shows the same main screen and the same numbers as 1.40 J (section 5, "What a correct start looks like"). Menus, SD card, GPS, the window and the other functions were **not checked** with this version, and the tests of section 7 run only with 1.40 J's files. |
+| Export (English) version 1.41 | **Boots to the main screen** (checked on 2026-12-06): the first boot (section 4, with its own images) initialised the EEPROM, and `bootcheck` showed the same main screen and the same numbers as 1.40 J (section 5, "What a correct start looks like"). **Not checked again with the present code.** Menus, SD card, GPS, the window and the other functions were **not checked** with this version, and the tests of section 7 run only with 1.40 J's files. |
 | Other export versions | **Not verified**, not tried. |
 | Other Japanese versions | **Not verified**, not tried. |
 
-**Other versions.** `--formatted-eeprom` finds the fields it copies by their layout in the program
-(`eeprom_fields` in `emu_unicorn/run.py`), so it is not tied to one version. Some RAM addresses that
-`emu_unicorn/bootcheck.py` reads (warning flags, frequency) and some code and RAM addresses in the
-comments and checks of `tools/rza1h/peers.py` and `tools/rza1h/machine.py` were found in 1.40 J;
-with 1.41 E the boot check gave the same values, but other versions are **not known**. If a version does
-not boot, run `emu_unicorn.run` with `--steps` growing and look at where it stops or loops.
+**Other versions.** The version texts of the partner chips, which the firmware compares when it starts, are found in
+your own program by the form of the instructions that use them (`tools/rza1h/program_form.py`); they are not in this
+repository. When they are not found it stops with an error. The RAM addresses that `emu_unicorn/bootcheck.py` and
+`emu_unicorn/radio.py` read, and the addresses in comments, were found in 1.40 J; with 1.41 E the boot check gave the
+same values, but other versions are **not known**.
 
 ### Icom's terms
 
@@ -81,7 +81,7 @@ py -3.14 -m venv .venv
 ```
 
 Build the C parts (`emu_unicorn/cfast/*.c`, `tools/rza1h/c/rzabus.c`) with `ziglang` (about 10 seconds;
-the emulator also builds them on first use, but the tests in section 7 skip 19 tests until they exist):
+the emulator also builds them on first use, but until they exist some of the tests in section 7 are skipped, and `tests.test_ether` ends with an error that names the missing file):
 
 ```powershell
 .venv\Scripts\python -c "from tools.rza1h import rzabus; from emu_unicorn.cfast import cexc, cslice; rzabus.build(); cexc.build(); cslice.build()"
@@ -103,41 +103,73 @@ Other names work too: every command takes the paths as arguments. `work\` is in 
 ## 4. Make the initialised EEPROM (once)
 
 A new radio's EEPROM is blank; the firmware fills it in on the first boot. The emulator does the
-same: start with the few fields that mark the EEPROM as formatted (copied at run time from your
-program in your flash image, `--formatted-eeprom`), run the first boot, and save the EEPROM:
+same: it boots with an empty EEPROM and saves what the firmware wrote:
 
 ```powershell
-.venv\Scripts\python -m emu_unicorn.run work\705J140.flash.bin --spi4 work\705J140\part_a.img --formatted-eeprom --steps 3600000000 --save-eeprom work\eeprom_after_init.bin
+.venv\Scripts\python -m emu_unicorn.bootcheck work\705J140.flash.bin --eeprom empty --spi4 work\705J140\part_a.img --save-eeprom work\eeprom_after_init.bin
 ```
 
-This runs 3.6 × 10⁹ instructions in the Python version of the machine (the diagnostic runner) and
-took about 4 minutes on the development PC (section 11: 4 min 11 s for 1.40 J, 3 min 54 s for 1.41 E). It prints the CPU state at the
-end.
+This runs 5.1 × 10⁹ instructions and took about 10 to 30 seconds on the development PC (with the patched Unicorn,
+section 6). It went well when the frequency `0014100000` and the warning flags `00000000` are printed at the end.
 
 Make the EEPROM with the images of the version you run, and make it again when you change the
-version: the firmware does not accept an EEPROM made by another version (tried: with the EEPROM made
-by 1.40 J, 1.41 E stops in its boot). For English 1.41, for example:
-
-```powershell
-.venv\Scripts\python -m emu_unicorn.run work\705E141.flash.bin --spi4 work\705E141\part_a.img --formatted-eeprom --steps 3600000000 --save-eeprom work\eeprom_705E141.bin
-.venv\Scripts\python -m emu_unicorn.gui work\705E141.flash.bin --spi4 work\705E141\part_a.img --eeprom work\eeprom_705E141.bin
-```
+version: when this was tried earlier, 1.41 E stopped in its boot with the EEPROM made by 1.40 J. An EEPROM with
+another name is given to the window and `bootcheck` with `--eeprom`.
 
 ## 5. Run
 
-The window (screen, keys, knobs; click = touch):
+**The window** (the radio's front with its screen, keys and knobs; click = touch):
 
 ```powershell
-.venv\Scripts\python -m emu_unicorn.gui work\705J140.flash.bin --spi4 work\705J140\part_a.img --eeprom work\eeprom_after_init.bin
+.venv\Scripts\python -m emu_unicorn.gui
 ```
 
-The window finds from the file which radio it is for (an IC-705 or IC-7300 flash image, or an IC-7300
-update file; `tools/rza1h/radio_detect.py`; when it cannot, choose with `--radio ic705` or
-`--radio ic7300`). The radio boots to its main screen after about 6 seconds of emulated time. The red "TX" box at the
-top left is drawn by the firmware itself; the same box was seen on a real radio while receiving (its
-meaning is not known). It does not mean that anything transmits. Settings in the window:
-speed (1x or as fast as possible), GPS time and position for the emulated GPS receiver, an SD card
-image, keeping the radio's settings between runs.
+It asks for a firmware file; name one after `gui` to start at once. It takes a flash image of an IC-705, IC-7300 or IC-9700, or an IC-7300 update file.
+
+Which radio a file is for is told from the shape of its contents (`tools/rza1h/radio_detect.py`). A file it does not recognise is an error; it is never run as some other radio's.
+
+**Changing the radio**: choose another file with **Firmware > Open...**. The front and the machine change together while the window stays open. If the new one cannot be started, the window says why and the old radio runs on.
+
+Files used when no option names another:
+
+| Radio | EEPROM image (`--eeprom`) | Also needed |
+| --- | --- | --- |
+| IC-705 | `work\eeprom_after_init.bin` | `work\705J140\part_a.img` (`--spi4`) |
+| IC-7300 | `work\ic7300\eeprom_after_init.bin` | nothing |
+| IC-9700 | `work\ic9700\eeprom_after_init.bin` | nothing |
+
+A missing file stops it with that file's name.
+
+**Using it**
+
+| To | Do this |
+| --- | --- |
+| press a key or touch the screen | click; keep the button down for a long press |
+| long-press with one click | tick **Long press** at the bottom |
+| turn a knob or the main dial | drag round it, or use the wheel over it |
+| push a knob | click it |
+| switch the radio off and on | hold POWER, then press it again |
+| change the size | **View > Size**; it starts at 1x (a 480 × 272 screen) |
+| change the speed | **Settings > Speed**; 1x keeps to real time, fastest uses all the PC has |
+
+The IC-9700 takes no keys until it has booted, because its firmware reads key combinations during the boot.
+
+**Also under Settings**: keep the radio's settings between runs, put the SD card in, copy a PC folder to the card or the card to a PC folder, and the GPS time and position (IC-705 only). Each radio has its own files (`work\emu_gui*`, `work\emu_gui7300*`, `work\emu_gui9700*`).
+
+**Nothing transmits.** The emulator has no radio part. TRANSMIT and TUNER on the IC-7300 and TRANSMIT on the IC-9700 are drawn only and do nothing.
+
+The fronts are drawn by this program with plain shapes. Positions and sizes were read by eye from the instruction manuals' figures, so they differ a little from the real radios.
+
+**A file for another radio**: with `--radio ic705` (or another), a file that is not that radio's is an error.
+`emu_unicorn.run`, `sublink` and `service` run the IC-705 only and refuse the images of the others.
+
+The radio boots to its main screen within some seconds of emulated time. The red "TX" box at the top left is drawn by
+the firmware itself; the same box was seen on a real radio while receiving (its meaning is not known). It does not
+mean that anything transmits.
+
+**The notice of the slow version**: without the patched Unicorn (section 6) the PyPI one is used, and the window says
+so at its top for as long as it is open: "Running on the slow version of Unicorn: calculations can be wrong." Commands
+without a window print the same once, on standard error, when they start.
 
 Check that a boot reaches the main screen without the window (prints the frequency, counts and
 warnings; `--shot` writes PNGs):
@@ -170,7 +202,7 @@ screen (quicker; the start-up exchange is then the model's). To save a machine b
 The only sub-CPU firmware we know of is that of the export firmware's update file (1.20-E00); the
 Japanese update files carry none, since the Japanese radio's sub-CPU keeps its own. The Japanese main
 firmware accepts a sub-CPU only when the fifth character of its version is "J", so the link gives
-the main "1.20-J00" (`--sub-letter none` passes the version as the sub sends it). The service
+the main the version with that letter in its place (`--sub-letter none` passes the version as the sub sends it). The service
 (`emu_unicorn/service.py`) takes `"subcpu": true` or an image path in `boot`, or the environment
 variable `IC705_SUBCPU`.
 
@@ -207,15 +239,15 @@ checked.
 
 ### What a correct start looks like
 
-With the Japanese 1.40 images (English 1.41 looked the same in the boot check), the initialised EEPROM and the window at 1x: the screen stays dark
+With the Japanese 1.40 images, the EEPROM made in section 4 and the window at 1x: the screen stays dark
 for a few seconds after power-on, and about 6 seconds after it (emulated time; `bootcheck` reaches it
 at about 2.3 × 10⁹ instructions) the frequency appears. At about 13 seconds (5.1 × 10⁹ instructions)
 the main screen shows: `USB`, `FIL2`, `P.AMP1` and `AGC-M` along the top, the frequency
 **14.100.00** in large digits, `VFO A` and a memory channel to its right, the S-meter scale (S 1-9,
 +20/+40/+60 dB in red) and the Po scale (0-100 %, 10W) below, a GPS satellite mark and the clock at
 the top right, and the red "TX" box at the top left. No warning window. `bootcheck` prints
-`frequency BCD ... 0014100000`, `warning flags ... 00000000 (no warning windows)` and the GPU counts
-`12927` at 3.6 × 10⁹ and `13664` at 5.1 × 10⁹ instructions. If an image is not right, the boot
+`frequency sent to the front CPU (BCD) ... 0014100000`, `start-up warning flags ... 00000000`, and the GPU counts
+`12927` at 3.6 × 10⁹ instructions and `GPU words 13698` at 5.1 × 10⁹. If an image is not right, the boot
 usually stops early (`STOPPED: stalled ...`), shows a warning window, or these numbers differ.
 
 Scripts and tests can drive the emulator as a separate process with one JSON command per line
@@ -223,18 +255,18 @@ Scripts and tests can drive the emulator as a separate process with one JSON com
 
 ## 6. Optional: the faster, patched Unicorn
 
-`emu_unicorn/unicorn-patches/` has patches 0002–0008 to Unicorn 2.1.4 (a store fast path, exact
-instruction counts without a hook per instruction, a VFP fix and others; each is explained in its
-[README](emu_unicorn/unicorn-patches/README.md)). With them the emulator is much faster, and one
-behaviour is right only with them: with the PyPI Unicorn a VFP instruction never traps, so the
-firmware's threads share the VFP registers (patch 0007). For normal use, build the patched DLL
-(the download of the Unicorn source is about 28 MB):
+`emu_unicorn/unicorn-patches/` has patches 0002–0009 to Unicorn 2.1.4 (a store fast path, exact
+instruction counts without a hook per instruction, a VFP fix, less work between blocks and others; each is explained
+in its [README](emu_unicorn/unicorn-patches/README.md)). With them the emulator is much faster, and **only with them
+are its calculations right**: with the PyPI Unicorn a VFP instruction never traps, so the firmware's threads share the
+VFP (floating-point) registers (patch 0007). It runs without them too, and says so (section 5). For normal use, build
+the patched DLL (the download of the Unicorn source is about 28 MB); it is the same for all three radios:
 
 ```powershell
 git clone --depth 1 --branch 2.1.4 https://github.com/unicorn-engine/unicorn.git work\unicorn\src
 cd work\unicorn\src
 $p = "..\..\..\emu_unicorn\unicorn-patches"
-git apply --ignore-whitespace "$p\0002-write-fast-path-except-pages-with-code.patch" "$p\0003-flush-translated-blocks-when-a-memory-hook-is-added.patch" "$p\0004-contextidr-flush-only-when-the-asid-changes.patch" "$p\0005-count-compiled-into-the-translated-code.patch" "$p\0006-stop-taken-in-the-slow-path-not-after-every-access.patch" "$p\0007-vfp-undef-when-cpacr-denies-cp10.patch" "$p\0008-count-per-block.patch"
+git apply --ignore-whitespace "$p\0002-write-fast-path-except-pages-with-code.patch" "$p\0003-flush-translated-blocks-when-a-memory-hook-is-added.patch" "$p\0004-contextidr-flush-only-when-the-asid-changes.patch" "$p\0005-count-compiled-into-the-translated-code.patch" "$p\0006-stop-taken-in-the-slow-path-not-after-every-access.patch" "$p\0007-vfp-undef-when-cpacr-denies-cp10.patch" "$p\0008-count-per-block.patch" "$p\0009-fewer-block-lookups.patch"
 cd ..\..\..
 copy emu_unicorn\unicorn-patches\build.bat work\unicorn\
 work\unicorn\build.bat patched
@@ -262,10 +294,21 @@ Then:
 .venv\Scripts\python -m unittest discover -s emu_unicorn -t .
 ```
 
-The first set needs no firmware (models of the peripherals, DMA, SD card, display, GPU, the IC-7300
-update file tool). For the IC-7300's tests see section 12. The second
-set runs the firmware where the files of steps 3, 4 and the snapshot are present and skips those
-tests otherwise; some need the patched Unicorn (section 6) and are skipped with the PyPI one.
+The first set needs no firmware (models of the peripherals, DMA, SD card, display, GPU, telling the radios apart,
+the IC-7300 update file tool). The second set runs the firmware where the files of steps 3, 4 and the snapshot are
+present and skips those tests otherwise; some need the patched Unicorn (section 6) and are skipped with the PyPI one.
+For the tests of the IC-7300 and the IC-9700 see sections 12 and 13.
+
+The window is checked with your own images like this (a missing image is an error; 1 to 3 minutes each;
+`--out <folder>` keeps pictures of the screen, which are never to be committed):
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.gui_check switch
+.venv\Scripts\python -m emu_unicorn.gui_check menu --radio ic705
+.venv\Scripts\python -m emu_unicorn.gui_check front --radio ic705
+```
+
+`switch` goes through all three radios in one window, so it needs the images of all three.
 
 ## 8. What is emulated and what is not
 
@@ -291,9 +334,10 @@ a simple stand-in.
 | Speaker, microphone, headphone and other jacks | **Not emulated**; audio goes in and out only as sample files |
 | Firmware update, writing to a real radio | **Not possible.** Nothing here talks to a radio or writes to one. There is no tool that reads or writes an IC-705 firmware file (the IC-7300 update file tool: section 12) |
 
-Timing is approximate. On the development PC with the patched Unicorn the emulated radio ran at about
-1.3–1.5 times real time (the window can hold it to 1x); with the PyPI Unicorn it is several times
-slower. Snapshots save the whole machine to continue later.
+Timing is approximate. On the development PC with the patched Unicorn (a DLL built with a profile) the main screen ran
+at these multiples of real time (2026-12-25, the better of two; they change much with what else the PC does): IC-705
+about 1.9, IC-7300 about 5.7, IC-9700 about 2.4 (1.6 on a busy PC). The window can hold the radio to 1x; with the PyPI
+Unicorn it is several times slower. Snapshots save the whole machine to continue later.
 
 How it differs from the radio: the peripheral models are built from the public RZ/A1H hardware manual
 and from our own analysis of the firmware (running it in the emulator and reading its program code,
@@ -302,20 +346,21 @@ code of the firmware is included). Where the firmware's behaviour depends on har
 not documented (for example the GPU's registers or the sub-CPU's messages), the model follows the
 firmware's use and may be wrong elsewhere. Screens that need a received signal, transmitting, or the
 missing modules above show what the firmware shows when nothing answers. 
+
 About the comments in the code: this repository was cut out of a larger private project. Comments
-still carry that project's work-step labels (such as `C-2.2-12`, `T-1`, `MODEL_VERSION 13`, "stage B"),
-and some refer to its internal notes (`notes/…`); those notes and the steps' records are not part of this
-repository. The labels are kept as history; the code does not depend on them. The snapshot file's mark
-`ic705-cleanroom-snapshot/1` and the `oracle` field of `compare`'s dumps carry the old project's name;
-they are kept unchanged for compatibility of the files.
+still carry that project's work-step labels (such as `C-2.2-12`, `T-1`, `MODEL_VERSION 13`, "stage B"); the
+steps' records are not part of this repository. The labels are kept as history; the code does not depend on them. The
+snapshot file's mark `ic705-cleanroom-snapshot/1` and the `oracle` field of `compare`'s dumps carry the old project's
+name; they are kept unchanged for compatibility of the files.
 
 ## 9. Not verified
 
-- Firmware versions other than Japanese 1.40 and English 1.41; with 1.41, anything beyond the boot to the main screen (section 1).
+- Firmware versions other than Japanese 1.40 and English 1.41; with 1.41, anything beyond the boot to the main screen, and that boot with the present code (section 1).
+- Building the patched Unicorn of section 6 from the start as written, with patch 0009 in it, as a plain build (the DLL in use was built with a profile from the same patches).
 - Whether Icom's terms for the firmware download allow its use in an emulator (section 1).
 - Operating systems other than Windows 11 x64; Python versions other than 3.14.
 - That every function of the radio behaves as on a real IC-705.
-- For the IC-7300: "Not verified with the IC-7300" in section 12.
+- For the IC-7300: "Not verified with the IC-7300" in section 12; for the IC-9700: "Not verified with the IC-9700" in section 13.
 
 ## 10. License
 
@@ -326,7 +371,10 @@ there is one license for everything. Third-party components: [NOTICE.md](NOTICE.
 
 There is no warranty of any kind. Use at your own risk.
 
-## 11. Checked from a clean clone
+## 11. Checked from a clean clone (2026-12-06, when it ran the IC-705 only)
+
+The table is the record of that version. Steps 4 and 6 have changed since. What was checked with the present
+version is at the end of this section.
 
 On 2026-12-06 this repository was cloned into an empty folder and the images of Japanese 1.40 and
 English 1.41 (prepared beforehand outside this repository) were put in `work\`. Windows 11 x64,
@@ -349,6 +397,27 @@ versions was used; `pip install` itself was not repeated). The steps were follow
 Not checked: the window, menus, SD card and GPS with 1.41 E; `pip install` from an empty environment;
 the build of the patched Unicorn (section 6) in a clean folder.
 
+### The present version (three radios, 2026-12-26)
+
+This branch was cloned on the development PC into an empty folder, images prepared beforehand (IC-705 1.40 J, the
+IC-7300 1.43 update file, IC-9700 1.50 J) were put in `work\`, and the steps were followed as written. Windows 11 x64,
+Python 3.14.3, the package versions of `requirements.txt` (an existing environment). The patched Unicorn was one built
+earlier with a profile from the same patches 0002–0009. The times are those of several runs at once.
+
+| Step | Result |
+| --- | --- |
+| 2. building the C parts | OK, 10 s |
+| first boot from an empty EEPROM (4, 12, 13) | OK on all three: IC-705 21 s, IC-7300 6 s, IC-9700 19 s |
+| `bootcheck` with the EEPROMs made | the main screen on all three. IC-705: GPU counts 12,927 / 13,698, no warnings; IC-7300: 9,874; IC-9700: 15,185 |
+| 5. boot with the real sub-CPU (`sublink`, IC-705) | OK, no warnings, 29 s |
+| 7. `tests` | 189 tests OK |
+| 7. `emu_unicorn`, patched Unicorn (with the IC-7300's side switching) | 103 tests OK; the IC-9700's 3 GPS and LAN tests OK too |
+| 7. `emu_unicorn`, PyPI Unicorn (without the IC-7300's side switching) | OK, 10 skipped (they need the patched Unicorn) |
+| the window (`gui_check`) | changing the radio, the menus of all three, and the keys and knobs of all three: all OK |
+
+Not checked: the boot of English 1.41 with the present version; `pip install` from an empty environment; building the
+patched Unicorn (section 6); `gui_check` with the PyPI Unicorn.
+
 ## 12. IC-7300
 
 The emulator also runs the **stock firmware of the Icom IC-7300**: the same main processor (RZ/A1H)
@@ -359,7 +428,7 @@ with the IC-7300's wiring and models of the partners its firmware waits for
 
 | What | Where it comes from | Where it goes | Notes |
 | --- | --- | --- | --- |
-| **IC-7300 update file** `work/ic7300/7300_143.dat` | Downloaded by you from Icom's page; nothing in this repository fetches it | `work/ic7300/` | Not obfuscated: the emulator reads it as it is. Never commit it. |
+| **IC-7300 update file** `work/ic7300/7300_143.dat` | Downloaded by you from Icom's page; nothing in this repository fetches it | `work/ic7300/` | Not obfuscated: the window reads it as it is. Never commit it. |
 | Initialised EEPROM image `work/ic7300/eeprom_after_init.bin` (64 KiB) | Made by you: one first boot in the emulator (below) | `work/ic7300/` | Derived from the firmware: keep it local. |
 
 No second serial flash image and no sub-CPU image are needed, unlike the IC-705.
@@ -367,7 +436,7 @@ No second serial flash image and no sub-CPU image are needed, unlike the IC-705.
 | Firmware | Status |
 | --- | --- |
 | 1.43 | **Verified**: boots to the main screen; front keys and dials, menus, power off and on, A/B side switching (the tests below). |
-| Other versions | **Not verified.** The addresses in `emu_unicorn/run7300.py` and `bootcheck7300.py` were found in 1.43. |
+| Other versions | **Not verified.** The addresses in `emu_unicorn/radio.py`, `run7300.py` and `bootcheck.py` were found in 1.43. |
 
 ### The update file tool
 
@@ -380,14 +449,16 @@ No second serial flash image and no sub-CPU image are needed, unlike the IC-705.
 `check` checks the lengths, the four MD5s and the packed (LZSS) contents (about 1 s). `flash` writes the
 16 MiB flash image (`--sides ab` adds side B, `--active b` the mark that makes it the side in use).
 `split` writes the parts. Everything they write is made from the firmware: keep it under `work\`. The
-emulator's commands and the window take the update file or the image as they are.
+window takes the update file or the image as they are; `bootcheck` takes the image (make it first with `flash`).
 
 ### Make the initialised EEPROM (once)
 
-From an empty EEPROM the IC-7300 boots to its main screen and writes its EEPROM; save it (about 10 s):
+From an empty EEPROM the IC-7300 boots to its main screen and writes its EEPROM. Make the flash image, boot it and
+save the EEPROM (about 10 s together):
 
 ```powershell
-.venv\Scripts\python -m emu_unicorn.bootcheck7300 work\ic7300\7300_143.dat --save-eeprom work\ic7300\eeprom_after_init.bin
+.venv\Scripts\python -m tools.ic7300dat flash work\ic7300\7300_143.dat work\ic7300\7300_143.flash.bin
+.venv\Scripts\python -m emu_unicorn.bootcheck work\ic7300\7300_143.flash.bin --eeprom empty --save-eeprom work\ic7300\eeprom_after_init.bin
 ```
 
 ### Run
@@ -396,7 +467,7 @@ From an empty EEPROM the IC-7300 boots to its main screen and writes its EEPROM;
 .venv\Scripts\python -m emu_unicorn.gui work\ic7300\7300_143.dat --eeprom work\ic7300\eeprom_after_init.bin
 ```
 
-The window finds from the file that it is for the IC-7300 (section 5). After power-on the main screen
+After power-on the main screen
 comes within a few seconds of emulated time. The front keys, the main dial, MULTI, TWIN PBT and AF
 RF/SQL work with the mouse; holding POWER switches the radio off, pressing it again on. TRANSMIT and
 TUNER are drawn and do nothing. The SD card image of Settings is `work\emu_gui7300_sd.img` (there are no
@@ -406,12 +477,11 @@ Check that a boot reaches the main screen without the window (prints counts and 
 `--shot` writes PNGs):
 
 ```powershell
-.venv\Scripts\python -m emu_unicorn.bootcheck7300 work\ic7300\7300_143.dat --eeprom work\ic7300\eeprom_after_init.bin --shot work\ic7300\boot
+.venv\Scripts\python -m emu_unicorn.bootcheck work\ic7300\7300_143.flash.bin --eeprom work\ic7300\eeprom_after_init.bin --shot work\ic7300\boot
 ```
 
-A correct start (1.43): `main loop passes` and `key scans` in the thousands, `GPU words 9874`,
-`front unit frames from the program 6`, `side flag ... 1 (1 = A, 0 = B)`, and the `GR2` picture shows
-`USB` and `FIL2` at the top, **14.100.00** in large digits, `VFO A`, and the S-meter and Po scales (the
+A correct start (1.43): `side (1 = A, 0 = B) ... 1`, `GPU words 9874`, `display configured: True`, and the `GR2`
+picture shows `USB` and `FIL2` at the top, **14.100.00** in large digits, `VFO A`, and the S-meter and Po scales (the
 red "TX" box at the top left does not mean transmitting, as on the IC-705).
 
 ### Tests
@@ -423,14 +493,14 @@ $env:IC7300_EMU = "1"; .venv\Scripts\python -m unittest emu_unicorn.test_ic7300_
 
 The first set needs no firmware (made-up update files; with your update file in `work\ic7300\` it is
 checked too). The second uses the update file and the EEPROM image and switches A -> B -> A with the
-firmware's own code and watchdog resets (about a minute on the development PC).
+firmware's own code and watchdog resets (about a minute on the development PC). It takes the EEPROM image made above.
 
 ### What is emulated and what is not (differences from section 8)
 
 | Part of the IC-7300 | In the emulator |
 | --- | --- |
 | Main processor and stock firmware, display and touch panel, EEPROM, SD card | **Emulated** (the same models as for the IC-705) |
-| Front unit (keys, dials, knobs, touch) | A model of how the firmware sees it (it sends back a status table). Some keys were not seen working (marked [?] in `emu_unicorn/gui_ic7300.py`) |
+| Front unit (keys, dials, knobs, touch) | A model of how the firmware sees it (it sends back a status table). The numbers of EXIT and AUTO TUNE are what was left when the other keys were known; those marked [?] (the microphone's keys) are not checked (`emu_unicorn/gui_panels/ic7300.toml`, `emu_unicorn/radio.py`) |
 | Receiver, transmitter, DSP / FPGA | **Not emulated.** Version queries of the DSP and others are answered with the version text read from your firmware (not kept in this repository) |
 | The two CI-V lines | The characters sent come back; no other device is there |
 | USB, LAN, speaker and other jacks | **Not emulated** |
@@ -450,3 +520,72 @@ own risk ([NOTICE.md](NOTICE.md)).
 - Firmware versions other than 1.43.
 - The front keys marked [?], the SD card copy menus, long runs.
 - Running an update file made by `with_program` on a radio (not tried in this repository).
+
+## 13. IC-9700
+
+The emulator also runs the **stock firmware of the Icom IC-9700**: the same main processor (RZ/A1H) with the IC-9700's
+wiring and models of the partners its firmware waits for (`tools/rza1h/board9700.py`, `emu_unicorn/board_run.py`,
+`emu_unicorn/radio.py`).
+
+### What you have to provide
+
+| What | Where it comes from | Where it goes | Notes |
+| --- | --- | --- | --- |
+| **Main flash image** `work/ic9700/9700_150.flash.bin` | Prepared by you (see the box at the top of this README: the IC-9700 update files are obfuscated) | `work/ic9700/` | 16 MiB (16,777,216 bytes): the contents of the main serial flash as the CPU sees it at 0x18000000. Never commit it. |
+| Initialised EEPROM image `work/ic9700/eeprom_after_init.bin` (256 KiB) | Made by you: one first boot in the emulator (below) | `work/ic9700/` | Derived from the firmware: keep it local. |
+
+| Firmware | Status |
+| --- | --- |
+| Japanese version 1.50 | **Verified**: boots to the main screen; front keys and knobs, menus, power off and on, making its folders on the SD card. Development and tests used this version. |
+| Other versions | **Not verified.** |
+
+### Make the initialised EEPROM (once)
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.bootcheck work\ic9700\9700_150.flash.bin --eeprom empty --steps 5000000000 --save-eeprom work\ic9700\eeprom_after_init.bin
+```
+
+This took about 10 s on the development PC. From an empty EEPROM the main screen comes after about 4.4 × 10⁹
+instructions (later boots need only 3 × 10⁹).
+
+### Run
+
+```powershell
+.venv\Scripts\python -m emu_unicorn.gui work\ic9700\9700_150.flash.bin
+.venv\Scripts\python -m emu_unicorn.bootcheck work\ic9700\9700_150.flash.bin --eeprom work\ic9700\eeprom_after_init.bin --shot work\ic9700\boot
+```
+
+A correct start (1.50 J): the `GR2` picture shows **145.000.00** in the upper half and **433.000.00**, dimmed, in the
+lower one, each with `FM`, `FIL1`, `VFO A` and the S-meter and Po scales. `bootcheck` prints `GPU words 15185` (at
+3 × 10⁹ instructions) and `display configured: True`. The red "TX" box at the top left does not mean transmitting, as
+on the other radios.
+
+### Tests
+
+```powershell
+.venv\Scripts\python -m unittest tests.test_board9700 tests.test_ether
+.venv\Scripts\python -m emu_unicorn.bootcheck work\ic9700\9700_150.flash.bin --eeprom work\ic9700\eeprom_after_init.bin --save work\ic9700\snap_main.bin
+$env:IC9700_EMU = "1"; .venv\Scripts\python -m unittest emu_unicorn.emutests.test_gps9700 emu_unicorn.emutests.test_lan9700
+```
+
+The first line needs no firmware. The second makes a snapshot of the main screen, and from it the third runs the
+firmware with the models of a GPS receiver and of the wired LAN (about 20 s together).
+
+### What is emulated and what is not (differences from section 8)
+
+| Part of the IC-9700 | In the emulator |
+| --- | --- |
+| Main processor and stock firmware, display and touch panel, EEPROM, SD card | **Emulated** (the same models as for the IC-705) |
+| Front unit (keys, dials, knobs, touch), the clock chip | Models of how the firmware sees them. Those marked [?] (the microphone's keys) are not checked |
+| Sub-CPU, DSPs, FPGA | Models that only answer what starting and operating need. Version queries are answered with the version text read from your firmware (not kept in this repository). No signal processing |
+| Receiver, the spectrum scope's picture, S-meter | **Not emulated.** The scope screen opens, but there is no data for its picture |
+| GPS receiver (one connected to the [DATA] jack) | A stand-in, for tests only; the window has no items for it |
+| Wired LAN | A model of the chip and a made-up network inside the emulator (`tools/rza1h/fakenet.py`), for tests only. **It is never connected to your PC's network** |
+| CI-V, USB, speaker and other jacks | **Not emulated** |
+| Transmitting | **Not present.** TRANSMIT is drawn only and does nothing; the transmit request inputs stay "no request" |
+
+### Not verified with the IC-9700
+
+- Firmware versions other than Japanese 1.50.
+- Screens of functions that need the partner chips or a signal (satellite, DV, DD and others).
+- That it behaves as on a real radio over a long time.

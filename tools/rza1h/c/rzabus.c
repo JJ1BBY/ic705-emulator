@@ -30,6 +30,9 @@ typedef struct { cbuf tx, rx; } rza_rspi_t;
 #define NSCIF 8                     /* 3-2: SCIF channels kept (the IC-705 uses 0..4, the IC-7300 0..7) */
 #define NRSPI 5
 
+#define ACC_N 512
+typedef struct { uint32_t addr, gen, size, slot; uint16_t gates; uint8_t sized; int32_t h0, h1; uint8_t *mem; } acc_t;
+
 struct rza_bus {
     int nwin;
     win_t win[8];
@@ -83,6 +86,8 @@ struct rza_bus {
     rza_port_fn port_fn;
     rza_i2c_fn i2c_fn;
     int64_t i2c[16];                          /* see I2S_* */
+    uint8_t i2c_rd[256], i2c_wr[256];         /* data bytes carried in lumps: see i2c_call */
+    int i2c_rn, i2c_rk, i2c_wn, i2c_open, i2c_lumps;
     int npd;                                  /* C-2.2-15: Python pull-downs mirrored in C */
     uint8_t pd_port[16], pd_bit[16], pd_vb[16], pd_va[16];
     int64_t pd_at[16];
@@ -136,6 +141,11 @@ struct rza_bus {
     cbuf dm_tr;                               /* its transfers not yet in Dmac.transfers: n, src, dst, count, data */
     int64_t sy[16];                           /* 4-3: the synchronous receive peer (sync_write) */
     cbuf sy_cmds;                             /* its words taken since Python last looked (uint32 each) */
+    /* 2026-12-25: what an access to a register finds (its gates, hooks, place in the window and in `seen`), kept
+     * per address so that it is not searched every time. map_gen moves when any of those tables change. */
+    uint32_t map_gen;
+    acc_t acc[2][ACC_N];                      /* reads, writes */
+    int64_t ph[48];                           /* the Ethernet PHY behind PIR (phy_write) */
 };
 
 rza_bus *rza_create(int nwin, const uint32_t *base, const uint32_t *size)
@@ -144,6 +154,7 @@ rza_bus *rza_create(int nwin, const uint32_t *base, const uint32_t *size)
     rza_bus *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     b->nwin = nwin;
+    b->map_gen = 1;
     {   /* 3-2: the IC-705's SCIF 0..4 (Scif.RXI / TXI of machine.py) until rza_scif_config says otherwise */
         static const uint32_t rxi[5] = {0, 0, 231, 235, 239}, txi[5] = {0, 0, 232, 236, 240};
         b->nscif = 5;
@@ -210,6 +221,7 @@ static void *dup_n(const void *p, size_t n, size_t sz)
 int rza_set_hooks(rza_bus *b, const rza_hook_row *rd, int nrd, const rza_hook_row *wr, int nwr,
                   const uint32_t *srd, int nsrd, const uint32_t *swr, int nswr)
 {
+    b->map_gen++;
     free(b->hr); free(b->hw); free(b->sr); free(b->sw);
     b->hr = dup_n(rd, nrd, sizeof *rd); b->nhr = nrd;
     b->hw = dup_n(wr, nwr, sizeof *wr); b->nhw = nwr;
@@ -306,15 +318,6 @@ void rza_log_config(rza_bus *b, uint32_t limit, uint32_t already_logged)
 }
 uint32_t rza_log_count(rza_bus *b) { return b->log_n; }
 const rza_log_ent *rza_log_ptr(rza_bus *b) { return b->log; }
-
-static inline void note(rza_bus *b, int kind, uint32_t addr, uint32_t size, uint64_t value)
-{
-    rza_seen_add(b, kind, addr, size, 1);
-    if (b->log_n < b->log_cap) {
-        rza_log_ent *e = &b->log[b->log_n++];
-        e->addr = addr; e->kind = (uint8_t)kind; e->size = (uint8_t)size; e->value = value;
-    }
-}
 
 /* ---- GIC: the same steps as class Gic in tools/rza1h/machine.py ---- */
 #define G_EN 1
@@ -901,9 +904,48 @@ static inline int port_driven(rza_bus *b, int n, int bit)
     return (b->p_out[n] >> bit) & 1;
 }
 
+/* The target's data bytes go to and from Python in lumps, not one call a byte (a settings save reads the
+ * EEPROM without a pause: 110,000 bytes a second). Read: op 4 fills i2c_rd with the bytes that would come next
+ * and moves nothing, op 6 says how many of them were taken. Written: they wait in i2c_wr, op 5 hands them on.
+ * rza_i2c_flush does both, before any other operation, at the end of a run, and whenever Python's side is used
+ * (peers.I2cTargets.before). A target that answered its address takes every byte. */
+void rza_i2c_flush(rza_bus *b)
+{
+    int w = b->i2c_wn, r = b->i2c_rk;
+    b->i2c_wn = b->i2c_rk = b->i2c_rn = 0;
+    if (w) PYC(b)->i2c_fn(5, w);
+    if (r) PYC(b)->i2c_fn(6, r);
+}
+
+uint8_t *rza_i2c_lumps(rza_bus *b, int which, int on)
+{
+    b->i2c_lumps = on;
+    return which ? b->i2c_wr : b->i2c_rd;
+}
+
 static int64_t i2c_call(rza_bus *b, int op, int byte)
 {
-    return b->i2c_fn ? PYC(b)->i2c_fn(op, byte) : 0;
+    int64_t r;
+    if (!b->i2c_fn) return 0;
+    if (b->i2c_lumps && b->i2c_open) {
+        if (op == 2) {
+            if (b->i2c_rk == b->i2c_rn) {
+                rza_i2c_flush(b);
+                b->i2c_rn = (int)PYC(b)->i2c_fn(4, (int)sizeof b->i2c_rd);
+                if (b->i2c_rn <= 0) { b->i2c_rn = 0; return PYC(b)->i2c_fn(2, 0); }
+            }
+            return b->i2c_rd[b->i2c_rk++];
+        }
+        if (op == 1) {
+            if (b->i2c_wn == (int)sizeof b->i2c_wr) rza_i2c_flush(b);
+            b->i2c_wr[b->i2c_wn++] = (uint8_t)byte;
+            return 1;
+        }
+    }
+    rza_i2c_flush(b);
+    r = PYC(b)->i2c_fn(op, byte);
+    b->i2c_open = op == 0 && r != 0;
+    return r;
 }
 
 static void i2c_drive_bit(int64_t *s)
@@ -1307,6 +1349,7 @@ static void gate_c_run(rza_bus *b, int g)
     if (b->g_ext[g]) { b->g_due[g] = b->g_ext[g](b->g_ext_ctx[g], b->g_ext_arg[g]); return; }
     if (b->dv[DV_ON] && g == b->dv[DV_GATE]) { rza_dsp_update(b); b->g_due[g] = rza_dsp_due(b); }
     else if (b->hs[HS_ON] && g == b->hs[HS_GATE]) { rza_hs_update(b); b->g_due[g] = rza_hs_due(b); }
+    else if (b->pn[PN_ON] && g == b->pn[PN_GATE]) { rza_panel_update(b); b->g_due[g] = rza_panel_due(b); }
 }
 int rza_gate_part(rza_bus *b, int lo, int hi)
 {
@@ -1536,6 +1579,61 @@ int64_t *rza_sync_ptr(rza_bus *b) { return b->sy; }
 const uint8_t *rza_sync_cmds(rza_bus *b, uint32_t *n) { *n = b->sy_cmds.n; return b->sy_cmds.p; }
 void rza_sync_clear(rza_bus *b) { b->sy_cmds.n = 0; b->sy[SY_NLOG] = 0; }
 
+/* --- the Ethernet PHY behind PIR (tools/rza1h/ether.py Phy, the same state and steps) ------------------ */
+enum { PH_ON, PH_MDC, PH_ONES, PH_N, PH_SHIFT, PH_MDI, PH_LINK, PH_ADDR, PH_RN, PH_REG = 16 };
+#define ETHER_PIR 0xE8203520u
+static void phy_reset(int64_t *s)
+{
+    for (int n = 0; n < 32; n++) s[PH_REG + n] = 0;
+    s[PH_REG] = 0x3000; s[PH_REG + 1] = 0x7809; s[PH_REG + 2] = 0x0007; s[PH_REG + 3] = 0xC0F1; s[PH_REG + 4] = 0x01E1;
+}
+static int64_t phy_value(const int64_t *s, int n)
+{
+    int link = s[PH_LINK] && !(s[PH_REG] & 0x0800);
+    if (n == 1) return s[PH_REG + 1] | (link ? 0x24 : 0);
+    if (n == 5) return link ? 0x45E1 : 0;
+    return s[PH_REG + n];
+}
+static void phy_store(int64_t *s, int n, int64_t v)
+{
+    if (n == 0 && (v & 0x8000)) phy_reset(s);
+    else if (n == 0) s[PH_REG] = v & ~0x0200;
+    else if (n != 1 && n != 2 && n != 3 && n != 5 && n != 6) s[PH_REG + n] = v;
+}
+static void phy_clock(int64_t *s, int bit)
+{
+    if (!s[PH_N]) {
+        if (bit) { if (s[PH_ONES] < 32) s[PH_ONES]++; }
+        else { s[PH_N] = s[PH_ONES] == 32; s[PH_ONES] = 0; s[PH_SHIFT] = 0; }
+        return;
+    }
+    int64_t n = ++s[PH_N];
+    if (n <= 14) {
+        int64_t v = s[PH_SHIFT] = s[PH_SHIFT] << 1 | bit;
+        if (n == 14) {
+            int64_t op = (v >> 10) & 3;
+            if ((v >> 12) != 1 || (op != 1 && op != 2) || ((v >> 5) & 31) != s[PH_ADDR]) { s[PH_N] = 0; return; }
+            s[PH_RN] = (v & 31) | (int64_t)(op == 1) << 5;
+            s[PH_SHIFT] = op == 1 ? 0 : phy_value(s, (int)(v & 31));
+        }
+    } else if (s[PH_RN] < 32) {
+        s[PH_MDI] = n == 15 ? 0 : n == 32 ? 1 : (s[PH_SHIFT] >> (31 - n)) & 1;
+    } else if (n > 16) {
+        s[PH_SHIFT] = s[PH_SHIFT] << 1 | bit;
+        if (n == 32) phy_store(s, (int)(s[PH_RN] & 31), s[PH_SHIFT]);
+    }
+    if (n == 32) s[PH_N] = 0;
+}
+static void phy_write(rza_bus *b, uint64_t v)
+{
+    int64_t *s = b->ph, mdc = (int64_t)(v & 1);
+    if (mdc && !s[PH_MDC]) phy_clock(s, (v & 2) ? (int)(v >> 2) & 1 : 1);
+    s[PH_MDC] = mdc;
+    rza_put(b, ETHER_PIR, 4, v & 7);
+}
+static uint64_t phy_read(rza_bus *b) { return (rza_get(b, ETHER_PIR, 4) & 7) | (uint64_t)b->ph[PH_MDI] << 3; }
+int64_t *rza_phy_ptr(rza_bus *b) { return b->ph; }
+
 static inline uint64_t hook_read(rza_bus *b, const rza_hook_row *r)
 {
     switch (r->handler) {
@@ -1546,6 +1644,7 @@ static inline uint64_t hook_read(rza_bus *b, const rza_hook_row *r)
     case RZA_H_RSPI: return rspi_read(b, r->arg >> 8, r->arg & 0xFF);
     case RZA_H_PORT: return port_read(b, r->arg & 0xFF);
     case RZA_H_DMAC: return dmac_read(b, r);
+    case RZA_H_PHY: return phy_read(b);
     }
     return RZA_CB(0, PYC(b)->rd(r->addr));
 }
@@ -1561,6 +1660,7 @@ static inline void hook_write(rza_bus *b, const rza_hook_row *r, uint64_t v)
     case RZA_H_DMAC: dmac_write(b, r, v); return;
     case RZA_H_ADC: adc_write(b, r, v); return;
     case RZA_H_GPU: gpu_write(b, r, v); return;
+    case RZA_H_PHY: phy_write(b, v); return;
     case RZA_H_SYNC: if (sync_write(b, v)) return; b->sy[SY_PYCALLS]++; break;
     }
     RZA_CBV(1, PYC(b)->wr(r->addr, v));
@@ -1569,6 +1669,7 @@ static inline void hook_write(rza_bus *b, const rza_hook_row *r, uint64_t v)
 int rza_gate_add(rza_bus *b, uint32_t lo, uint32_t hi)
 {
     if (b->ngate >= 16) return -1;
+    b->map_gen++;
     b->g_lo[b->ngate] = lo; b->g_hi[b->ngate] = hi;
     b->g_due[b->ngate] = 0; b->g_dirty[b->ngate] = 1;
     b->g_rdpure[b->ngate] = 0;
@@ -1577,6 +1678,7 @@ int rza_gate_add(rza_bus *b, uint32_t lo, uint32_t hi)
 int rza_gate_extend(rza_bus *b, int g, uint32_t lo, uint32_t hi)
 {
     if (g < 0 || g >= b->ngate || b->nxg >= 16) return -1;
+    b->map_gen++;
     b->xg_g[b->nxg] = (uint8_t)g; b->xg_lo[b->nxg] = lo; b->xg_hi[b->nxg] = hi;
     b->nxg++;
     return 0;
@@ -1649,6 +1751,7 @@ void rza_gate_set_ext(rza_bus *b, int g, rza_ext_fn fn, void *ctx, int arg)
 void rza_gate_reset(rza_bus *b)
 {
     for (int g = 0; g < 16; g++) b->g_ext[g] = NULL;
+    b->map_gen++;
     b->ngate = 0;
     b->nxg = 0;
     b->gsplit = -1;
@@ -1670,69 +1773,130 @@ static inline void gate_touch(rza_bus *b, uint32_t addr)
 /* C-2.2-14: a change of a gated model's state that does not come through a register access of the
  * CPU (a DMA, a card inserted): mark the gates that cover `addr` dirty */
 void rza_gate_touch(rza_bus *b, uint32_t addr) { gate_touch(b, addr); }
-/* C-2.13 stage 3: a read of the CPU. A gate whose model reads have no effect outside [g_rdlo, g_rdhi)
- * (rza_gate_read_range) is not woken by the other reads of its ranges. */
-static inline void gate_touch_rd(rza_bus *b, uint32_t addr)
+/* The gates an access wakes. C-2.13 stage 3: a gate whose model reads have no effect outside [g_rdlo, g_rdhi)
+ * (rza_gate_read_range) is not woken by the CPU's other reads of its ranges. */
+static uint16_t gate_mask(rza_bus *b, int kind, uint32_t addr)
 {
-    for (int i = 0; i < b->ngate; i++)
-        if (addr >= b->g_lo[i] && addr < b->g_hi[i]
-            && (!b->g_rdpure[i] || (addr >= b->g_rdlo[i] && addr < b->g_rdhi[i]))) {
-            if (!b->g_dirty[i]) b->g_gen++;
-            b->g_dirty[i] = 1;
-        }
-    for (int i = 0; i < b->nxg; i++)
-        if (addr >= b->xg_lo[i] && addr < b->xg_hi[i]) {
-            int g = b->xg_g[i];
-            if (b->g_rdpure[g] && !(addr >= b->g_rdlo[g] && addr < b->g_rdhi[g])) continue;
-            if (!b->g_dirty[g]) b->g_gen++;
-            b->g_dirty[g] = 1;
-        }
+    uint32_t m = 0;
+    for (int i = 0; i < b->ngate; i++) if (addr >= b->g_lo[i] && addr < b->g_hi[i]) m |= 1u << i;
+    for (int i = 0; i < b->nxg; i++) if (addr >= b->xg_lo[i] && addr < b->xg_hi[i]) m |= 1u << b->xg_g[i];
+    if (!kind)
+        for (int g = 0; g < b->ngate; g++)
+            if (b->g_rdpure[g] && !(addr >= b->g_rdlo[g] && addr < b->g_rdhi[g])) m &= ~(1u << g);
+    return (uint16_t)m;
+}
+static inline void gates_wake(rza_bus *b, uint32_t m)
+{
+    for (; m; m &= m - 1) {
+        int g = __builtin_ctz(m);
+        if (!b->g_dirty[g]) { b->g_gen++; b->g_dirty[g] = 1; }
+    }
+}
+static inline uint64_t seen_key(int kind, uint32_t addr, uint32_t size)
+{
+    return ((uint64_t)addr << 8) | ((uint64_t)kind << 4) | (size & 15);
+}
+/* kind 0 read, 1 write */
+static acc_t acc_find(rza_bus *b, int kind, uint32_t addr, uint32_t size)
+{
+    acc_t *e = &b->acc[kind][(addr ^ addr >> 9 ^ addr >> 18) & (ACC_N - 1)];
+    if (e->addr == addr && e->size == size && e->gen == b->map_gen) return *e;
+    const rza_hook_row *t = kind ? b->hw : b->hr;
+    int n = kind ? b->nhw : b->nhr, any = 0;
+    e->addr = addr; e->size = size; e->gen = b->map_gen;
+    e->gates = gate_mask(b, kind, addr);
+    e->sized = (uint8_t)(kind ? b->nsw && has_sized(b->sw, b->nsw, addr) : b->nsr && has_sized(b->sr, b->nsr, addr));
+    e->mem = loc(b, addr, size);
+    e->h0 = e->h1 = n ? lower(t, n, addr >= 3 ? addr - 3 : 0) : 0;
+    while (e->h1 < n && t[e->h1].addr < addr + size) { any |= addr < t[e->h1].addr + t[e->h1].width; e->h1++; }
+    if (!any) e->h1 = e->h0;
+    uint64_t key = seen_key(kind, addr, size);
+    e->slot = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & (b->scap - 1);
+    while (b->skey[e->slot] && b->skey[e->slot] != key) e->slot = (e->slot + 1) & (b->scap - 1);
+    return *e;
+}
+static inline uint64_t acc_get(const acc_t *e)
+{
+    uint64_t v = 0;
+    if (!e->mem) return 0;
+    if (e->size == 4) { uint32_t x; memcpy(&x, e->mem, 4); return x; }
+    if (e->size == 2) { uint16_t x; memcpy(&x, e->mem, 2); return x; }
+    if (e->size == 1) return *e->mem;
+    memcpy(&v, e->mem, e->size < 8 ? e->size : 8);
+    return v;
+}
+static inline void acc_note(rza_bus *b, const acc_t *e, int kind, uint64_t v)
+{
+    if (e->slot < b->scap && b->skey[e->slot] == seen_key(kind, e->addr, e->size)) b->scnt[e->slot]++;
+    else rza_seen_add(b, kind, e->addr, e->size, 1);
+    if (b->log_n < b->log_cap) {
+        rza_log_ent *q = &b->log[b->log_n++];
+        q->addr = e->addr; q->kind = (uint8_t)kind; q->size = (uint8_t)e->size; q->value = v;
+    }
 }
 void rza_gate_read_range(rza_bus *b, int g, uint32_t lo, uint32_t hi)
 {
     if (g < 0 || g >= b->ngate) return;
+    b->map_gen++;
     b->g_rdpure[g] = 1; b->g_rdlo[g] = lo; b->g_rdhi[g] = hi;
+}
+
+int rza_read_plain(rza_bus *b, uint32_t addr, uint32_t size, int64_t until)
+{
+    acc_t e = acc_find(b, 0, addr, size);
+    if (e.sized || e.h1 - e.h0 != 1) return 0;
+    const rza_hook_row *r = &b->hr[e.h0];
+    int n = (int)(r->arg & 0xFF);
+    if (r->handler == RZA_H_OSTM) {
+        int i = (int)(r->arg >> 8);
+        return n != 3 && addr == OSTM_BASE[i] + 4 && size == 4 && b->ticks && b->ostm_run[i] && (rza_get(b, OSTM_BASE[i] + 0x20, 1) & 2);
+    }
+    if (r->handler != RZA_H_PORT || ((b->p_pdmask | b->p_check) && ((b->p_pdmask >> n) & 1 || b->p_check))) return 0;
+    for (int i = 0; i < b->npd; i++)
+        if (b->pd_port[i] == n && now(b) < b->pd_at[i] && b->pd_at[i] <= until) return 0;
+    return 2;
+}
+void rza_read_again(rza_bus *b, uint32_t addr, uint32_t size, uint64_t n)
+{
+    rza_seen_add(b, 0, addr, size, n);
+    if (addr == OSTM_BASE[0] + 4 || addr == OSTM_BASE[1] + 4) *b->ticks += (int64_t)n;
 }
 
 uint64_t rza_read(rza_bus *b, uint32_t addr, uint32_t size)
 {
-    gate_touch_rd(b, addr);
-    if (b->nsr && has_sized(b->sr, b->nsr, addr)) {
+    acc_t e = acc_find(b, 0, addr, size);        /* a copy: a hook may read other registers */
+    gates_wake(b, e.gates);
+    if (e.sized) {
         int j = b->fifo_on ? rspi_spdr(addr) : -1;
         rza_put(b, addr, size, j >= 0 ? spdr_read(b, j, size) : RZA_CB(2, PYC(b)->srd(addr, size)));
     }
-    if (b->nhr) {
-        uint32_t end = addr + size;
-        for (int i = lower(b->hr, b->nhr, addr >= 3 ? addr - 3 : 0); i < b->nhr && b->hr[i].addr < end; i++) {
-            uint32_t reg = b->hr[i].addr, w = b->hr[i].width;
-            if (addr < reg + w) rza_put(b, reg, w, hook_read(b, &b->hr[i]));
-        }
+    for (int i = e.h0; i < e.h1; i++) {
+        uint32_t reg = b->hr[i].addr, w = b->hr[i].width;
+        if (addr < reg + w) rza_put(b, reg, w, hook_read(b, &b->hr[i]));
     }
-    uint64_t v = rza_get(b, addr, size);
-    note(b, 0, addr, size, v);
+    uint64_t v = acc_get(&e);
+    acc_note(b, &e, 0, v);
     return v;
 }
 
 void rza_write(rza_bus *b, uint32_t addr, uint32_t size, uint64_t value)
 {
-    gate_touch(b, addr);
-    rza_put(b, addr, size, value);
+    acc_t e = acc_find(b, 1, addr, size);
+    gates_wake(b, e.gates);
+    if (e.mem) memcpy(e.mem, &value, size < 8 ? size : 8);
     if (addr >= b->notify_lo && addr < b->notify_hi) {
         b->mt_due_valid = 0;                 /* MTU2: compare times may change */
         if (b->notify) PYC(b)->notify();
     }
-    if (b->nsw && has_sized(b->sw, b->nsw, addr)) {
+    if (e.sized) {
         int j = b->fifo_on ? rspi_spdr(addr) : -1;
         if (j >= 0) spdr_write(b, j, value, size); else RZA_CBV(3, PYC(b)->swr(addr, value, size));
     }
-    if (b->nhw) {
-        uint32_t end = addr + size;
-        for (int i = lower(b->hw, b->nhw, addr >= 3 ? addr - 3 : 0); i < b->nhw && b->hw[i].addr < end; i++) {
-            uint32_t reg = b->hw[i].addr, w = b->hw[i].width;
-            if (addr < reg + w) hook_write(b, &b->hw[i], rza_get(b, reg, w));
-        }
+    for (int i = e.h0; i < e.h1; i++) {
+        uint32_t reg = b->hw[i].addr, w = b->hw[i].width;
+        if (addr < reg + w) hook_write(b, &b->hw[i], rza_get(b, reg, w));
     }
-    note(b, 1, addr, size, value);
+    acc_note(b, &e, 1, value);
 }
 
 /* ---- C-2.3: continuous DMA streams (machine.Dmac.update / _frame) and the SSIF data (ssif.Ssif).
@@ -1960,3 +2124,38 @@ void rza_tx_clear(rza_bus *b)
 }
 uint8_t *rza_dma_log(rza_bus *b, uint32_t *n) { *n = b->d_logn; return b->d_log; }
 void rza_dma_log_clear(rza_bus *b) { b->d_logn = 0; }
+
+/* ---- drawing images, a row at a time (vg.py; the same arithmetic) ---- */
+static inline void put565(uint8_t *d, uint32_t r, uint32_t g, uint32_t b)
+{
+    uint32_t v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
+    d[0] = (uint8_t)v; d[1] = (uint8_t)(v >> 8);
+}
+int rza_row_argb(uint8_t *dst, const uint8_t *src, const int32_t *gx, const int32_t *col, int n)
+{
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        const uint8_t *p = src + 4 * col[i];
+        uint8_t *q = dst + 2 * gx[i];
+        uint32_t b = p[0], g = p[1], r = p[2], a = p[3];
+        if (!a) continue;
+        if (a < 255) {
+            uint32_t d = q[0] | (uint32_t)q[1] << 8;
+            r = (r * a + (d >> 11 << 3) * (255 - a)) / 255;
+            g = (g * a + ((d >> 5 & 63) << 2) * (255 - a)) / 255;
+            b = (b * a + ((d & 31) << 3) * (255 - a)) / 255;
+        }
+        put565(q, r, g, b);
+        k++;
+    }
+    return k;
+}
+int rza_row_grey(uint8_t *dst, const uint8_t *src, const int32_t *gx, const int32_t *col, int n)
+{
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t v = src[col[i]];
+        if (v) { put565(dst + 2 * gx[i], v, v, v); k++; }
+    }
+    return k;
+}

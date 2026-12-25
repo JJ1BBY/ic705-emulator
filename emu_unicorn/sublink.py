@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The real sub-CPU firmware on the main CPU's panel link (step 5, notes/sub-cpu-emulator.md).
+"""The real sub-CPU firmware on the main CPU's panel link.
 
 Replaces the inferred models `bus.panel` (PanelLink) and `bus.panel_hs`
 (PanelHandshake) of tools/rza1h with the STM32L051 emulator (emu_unicorn/subcpu.py)
@@ -7,10 +7,9 @@ running the sub-CPU firmware from a flash image you prepared (README). Works wit
 slice) and with the C bus (refresh_cbus; update() when its gate says so: quiet(),
 gate_ranges, c_pull_down).
 The link, with the sub-CPU's whole state, goes into the main machine's snapshots
-(SubCpu.__getstate__), so a machine booted once with the sub can be saved and loaded
-(notes/sub-cpu-in-tools.md).
+(SubCpu.__getstate__), so a machine booted once with the sub can be saved and loaded.
 
-Wiring (notes/sub-cpu-link.md; inferred from both firmwares, not checked on a radio):
+Wiring (inferred from both firmwares, not checked on a radio):
 
     main P7_11 (out) -> sub PC13   request
     main P7_9  (in)  <- sub PB7    acknowledge
@@ -40,7 +39,7 @@ BYTE_TICKS = 123                     # 3.85 us at 32 MHz
 STATUS_BYTES = 54
 
 # monitor values the main expects at start (PanelLink.default_status): ADC channel -> fraction
-# (slot 6 = bytes 43-44 = temperature = ch9; slot 8 = bytes 47-48 = supply = ch4; notes/sub-cpu-emulator.md 2.3)
+# (slot 6 = bytes 43-44 = temperature = ch9; slot 8 = bytes 47-48 = supply = ch4)
 DEFAULT_ADC = {6: 0.0, 8: 0.0, 9: 0.5, 7: 0.0, 4: 0x300 / 1023, 5: 0.0}
 
 
@@ -126,10 +125,10 @@ class SubCpuLink:
         self.sub = sub if sub is not None else SubCpu(flash)
         for ch, v in (DEFAULT_ADC if adc is None else adc).items():
             self.sub.bus.adc.values[ch] = v
-        # version_letter: rewrite the region letter of the sub's version (status byte 6, "1.20-E00"
-        # -> "1.20-J00") on its way to the main. The sub firmware known is the export one; the
+        # version_letter: rewrite the region letter of the sub's version (status byte 6, E00
+        # -> J00) on its way to the main. The sub firmware known is the export one; the
         # Japanese main wants a 'J' there (0x20079A70) and treats the sub otherwise as the export
-        # main does (notes/sub-cpu-emulator.md 7). The sub itself stays 1.20-E00.
+        # main does. The sub itself stays E00.
         self.version_letter = ord(version_letter) if version_letter else None
         self._rx_pos = None                       # position in the table of the next data byte, or None
         self._rx_esc = False
@@ -352,12 +351,12 @@ class SubCpuLink:
     # every ACTIVE_STEP ticks; while it is quiet, every IDLE_TICKS: the sub-CPU then runs in longer
     # pieces instead of a few hundred cycles per slice of the main. IDLE_TICKS = 0: at every slice.
     # With these values the link's frames during a boot are the same, byte for byte, as with an update
-    # at every slice (notes/sub-cpu-in-tools.md 4).
+    # at every slice.
     ACTIVE_TICKS = 32_000             # 1 ms
     IDLE_TICKS = 32_000               # 1 ms
     ACTIVE_STEP = 2_000               # while busy: an update at least every 62.5 us (0 = at every slice)
 
-    # Lazy (IC705_SUB_LAZY=0 turns it off; notes/sub-cpu-in-tools.md 3.7): after an update that
+    # Lazy (IC705_SUB_LAZY=0 turns it off): after an update that
     # leaves the sub waiting (SubCpu.waiting: asleep, or in its polling loop, no exception pending)
     # with no byte to move, nothing of the sub can change before its next timer event unless the main
     # changes a line or writes a byte. Until then update() returns at once while the main's lines
@@ -627,7 +626,7 @@ def refresh_cbus(bus) -> None:
 
 
 # ---- the inferred model first, the real sub-CPU later (switch_in) --------------------------
-LINK = 0x204994E0                    # the main's link block (J 1.40, J 1.41, E 1.41: notes/sub-cpu-link.md 3)
+LINK = 0x204994E0                    # the main's link block (J 1.40, J 1.41, E 1.41)
 LINK_STATE, LINK_IMAGE = 0x5C, 0x5D  # 0 = idle; the 22-byte control image last sent
 
 
@@ -679,7 +678,7 @@ def switch_in(machine, flash: bytes, adc: dict[int, float] | None = None,
     on until its link is idle (at most max_steps instructions); the sub is then prepared from the
     main's last control image (prepare_sub) and attached. Booting with the model and switching here
     is much faster than booting with the sub, but the main's start-up exchange is then the model's,
-    not the sub's (notes/sub-cpu-in-tools.md 3.7)."""
+    not the sub's."""
     if has_sub(machine):
         return machine.bus.panel
     done = 0
@@ -702,14 +701,14 @@ def has_sub(machine) -> bool:
 # A freshly attached sub-CPU starts from its reset and knows nothing of the link: it cannot be put
 # on a main that was booted with the inferred model (its start-up exchange with the main is over).
 # The tools therefore boot the main and the sub together from power-on once and keep that machine
-# as a snapshot (the sub's state is in it: SubCpu.__getstate__). notes/sub-cpu-in-tools.md.
+# as a snapshot (the sub's state is in it: SubCpu.__getstate__).
 
 POWER_RELEASE = 600_000_000          # instructions with POWER held (as gui.py / service.py)
-BOOT_STEPS = 5_100_000_000           # power-on to the main screen (notes/emulator.md 70)
+BOOT_STEPS = 5_100_000_000           # power-on to the main screen
 DEFAULT_IMAGE = "work/subcpu_flash.bin"   # the sub-CPU's flash image, prepared by the user (README)
 SUB_FLASH_SIZE = 0x10000                  # STM32L051R8: 64 KiB of flash at 0x08000000
-# 'J': the version check of both mains accepts a sub whose 5th version character is 'J'
-# (notes/sub-cpu-emulator.md 7.1), and the Japanese main accepts nothing else
+# 'J': the version check of both mains accepts a sub whose 5th version character is 'J',
+# and the Japanese main accepts nothing else
 DEFAULT_LETTER = "J"
 
 
@@ -717,7 +716,11 @@ def sub_flash(path=None) -> bytes:
     """The sub-CPU's 64 KiB flash image (its flash as the sub-CPU sees it at 0x08000000), from a
     file the user prepared; by default work/subcpu_flash.bin. Nothing here reads an update file."""
     from pathlib import Path
-    p = Path(path) if path else Path(__file__).resolve().parents[1] / DEFAULT_IMAGE
+    from emu_unicorn import shared_work
+    places = [Path(path)] if path else shared_work.places(Path(DEFAULT_IMAGE).name)
+    p = next((p for p in places if p.is_file()), None)
+    if p is None:
+        raise FileNotFoundError(f"no sub-CPU flash image at {' or '.join(map(str, places))}: prepare one (README)")
     data = p.read_bytes()
     if len(data) != SUB_FLASH_SIZE:
         raise ValueError(f"{p}: the sub-CPU flash image must be {SUB_FLASH_SIZE} bytes, not {len(data)}")
@@ -760,7 +763,7 @@ def boot(flash: bytes, spi4: bytes | None, eeprom: bytes | None, sub: bytes,
 
 def main(argv=None) -> int:
     """Boot a main machine with the real sub-CPU and save it as a snapshot for gui.py --load,
-    ModTest(snapshot=...) and the service's load command."""
+    radio.py's snapshots and the service's load command."""
     import argparse
     import time
     from pathlib import Path
@@ -776,8 +779,13 @@ def main(argv=None) -> int:
     ap.add_argument("--save", type=Path, required=True, help="the snapshot to write")
     a = ap.parse_args(argv)
     t0 = time.time()
+    from emu_unicorn.radio import image_of
+    try:
+        flash = image_of(a.flash, "ic705")
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     letter = None if a.letter.lower() == "none" else a.letter
-    m, link = boot(a.flash.read_bytes(), a.spi4.read_bytes(), a.eeprom.read_bytes(), sub_flash(a.sub_image),
+    m, link = boot(flash, a.spi4.read_bytes(), a.eeprom.read_bytes(), sub_flash(a.sub_image),
                    letter, a.steps, c=False if a.python_bus else None)
     warn = bytes(m.uc.mem_read(0x20392F14, 4))
     print(f"booted in {time.time() - t0:.0f} s: {m.steps_done} instructions, {m.bus.ticks / P0_HZ:.2f} s emulated, "

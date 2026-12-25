@@ -523,6 +523,8 @@ class TestCBus(unittest.TestCase):
         if os.environ.get("IC705_C_DSP", "1") != "0":
             self.assertEqual(type(b.dspver).__name__, "CDsp")
         P, D, SPDR = 0xFCFE3000, 0xE8201000, 0xE800E004
+        for bus in (a, b):
+            bus.versions_are({"sub": "9.87-X00", "dsp": "7.65", "dv": "6.54", "fpga": "5.43"})
         rng = random.Random(11)
         words = [0xE0000000 | k for k in range(8)] + [0x020000A0, 0x80000000, 0xFFFFFFFF, 0x12345678]
         C = 0xE8202000

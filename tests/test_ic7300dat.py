@@ -142,5 +142,13 @@ class UserDat(unittest.TestCase):
             self.assertEqual(radio_of(img), "ic7300", p)
 
 
+class Packing(unittest.TestCase):
+    def test_a_faster_version_gives_the_same_bytes(self):
+        data = (PROGRAM + bytes(5000) + IMAGES["part2"]) * 2
+        packed = lzss.encode(data)
+        self.assertEqual(packed, lzss.encode_py(data))
+        self.assertEqual(lzss.decode(packed, len(data)), lzss.decode_py(packed, len(data)))
+
+
 if __name__ == "__main__":
     unittest.main()

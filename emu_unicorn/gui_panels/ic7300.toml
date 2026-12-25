@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The IC-7300's body for the emulator window (emu_unicorn/gui_body.py draws it).
+# Millimetres from the body's top left corner; box = [centre x, centre y, width, height].
+# Names and arrangement from the front panel section of the IC-7300's instruction manual
+# (pages 1-1 and 1-2); positions read by eye from its line figure and scaled to the body size in its
+# specifications, not measured on a radio. Nothing here is a picture, logo or font of Icom's.
+
+plates = [
+    { box = [124.8, 40.0, 128.4, 77.6], radius = 4.9, shade = "raised" },
+    { box = [114.0, 41.3, 101.3, 59.4], radius = 2.0, shade = "bezel" },
+    { box = [113.8, 83.7, 98.6, 9.6], radius = 2.2, shade = "well" },
+]
+
+decor = [
+    { kind = "jack", box = [15.5, 56.7, 9.9, 9.9] },
+    { kind = "mic", box = [15.5, 77.9, 20.2, 20.2] },
+    { kind = "sd", box = [42.6, 83.8, 26.6, 3.7] },
+    { kind = "lever", box = [207.2, 90.4, 5.9, 3.0] },
+]
+
+texts = [
+    { text = "IC-7300", at = [158.0, 6.6], size = 2.4 },
+    { text = "PHONES", at = [15.5, 49.3], size = 2.0 },
+    { text = "MIC", at = [15.5, 65.1], size = 2.0 },
+    { text = "TWIN PBT", at = [38.7, 5.7], size = 2.0 },
+    { text = "CLR", at = [50.0, 5.7], size = 1.7, tag = true },
+    { text = "AF - RF/SQL", at = [42.4, 51.7], size = 2.0 },
+    { text = "SD", at = [58.2, 83.8], size = 1.7, tag = true },
+    { text = "MULTI", at = [177.2, 7.4], size = 2.0 },
+    { text = "XFC", at = [176.9, 28.8], size = 2.0 },
+    { text = "TX/RX", at = [174.2, 53.7], size = 2.0 },
+]
+
+lamps = [
+    { id = "rx", box = [174.2, 56.9, 5.4, 2.2] },
+]
+
+keys = [
+    { id = "POWER", label = "POWER", shape = "rect", box = [15.5, 11.1, 17.2, 8.9], lamp = "power" },
+    { id = "TRANSMIT", label = "TRANSMIT", shape = "rect", box = [15.5, 21.9, 17.2, 7.6] },
+    { id = "TUNER", label = "TUNER", shape = "rect", box = [15.5, 31.8, 17.2, 7.6] },
+    { id = "VOX/BK-IN", label = "VOX/BK-IN", shape = "rect", box = [15.5, 41.9, 17.2, 7.6] },
+    { id = "P.AMP/ATT", label = "P.AMP", sub = "ATT", shape = "rect", box = [35.2, 37.7, 12.8, 6.2] },
+    { id = "NOTCH", label = "NOTCH", shape = "rect", box = [49.3, 37.7, 12.8, 6.2] },
+    { id = "NB", label = "NB", shape = "rect", box = [35.2, 45.8, 12.8, 6.2] },
+    { id = "NR", label = "NR", shape = "rect", box = [49.3, 45.8, 12.8, 6.2] },
+    { id = "MENU", label = "MENU", shape = "rect", box = [74.9, 83.5, 16.8, 7.4] },
+    { id = "FUNCTION", label = "FUNCTION", shape = "rect", box = [94.6, 83.5, 16.8, 7.4] },
+    { id = "M.SCOPE", label = "M.SCOPE", shape = "rect", box = [114.1, 83.5, 16.8, 7.4] },
+    { id = "QUICK", label = "QUICK", shape = "rect", box = [133.6, 83.5, 16.8, 7.4] },
+    { id = "EXIT", label = "EXIT", shape = "rect", box = [152.8, 83.5, 16.8, 7.4] },
+    { id = "XFC", label = "", shape = "round", box = [176.9, 37.7, 13.8, 13.8] },
+    { id = "AUTO TUNE", label = "AUTO\nTUNE", shape = "pill", box = [174.5, 70.7, 11.3, 6.4] },
+    { id = "SPEECH/LOCK", label = "SPEECH", sub = "LOCK", shape = "pill", box = [175.0, 85.0, 12.3, 6.9] },
+    { id = "RIT", label = "RIT", shape = "rect", box = [197.1, 9.4, 13.3, 6.4] },
+    { id = "⊿TX", label = "ΔTX", shape = "rect", box = [212.4, 9.4, 13.3, 6.4] },
+    { id = "CLEAR", label = "CLEAR", shape = "rect", box = [227.5, 9.4, 13.3, 6.4] },
+    { id = "SPLIT", label = "SPLIT", shape = "rect", box = [197.1, 17.7, 13.3, 6.4] },
+    { id = "A/B", label = "A/B", shape = "rect", box = [212.4, 17.7, 13.3, 6.4] },
+    { id = "V/M", label = "V/M", shape = "rect", box = [227.5, 17.7, 13.3, 6.4] },
+    { id = "DOWN", label = "▼", shape = "rect", box = [197.1, 26.1, 13.3, 6.4] },
+    { id = "UP", label = "▲", shape = "rect", box = [212.4, 26.1, 13.3, 6.4] },
+    { id = "MPAD", label = "MPAD", shape = "round", box = [228.7, 28.3, 10.6, 10.6] },
+]
+
+knobs = [
+    { id = "PBT_OUT", at = [42.4, 20.2], r = 12.6, style = "ring", inner = "PBT_IN", inner_r = 7.9 },
+    { id = "RF_SQL", at = [42.4, 66.5], r = 12.6, style = "ring", inner = "AF", inner_r = 7.9 },
+    { id = "MULTI", at = [176.9, 18.5], r = 8.4, style = "plain" },
+    { id = "MAIN", at = [207.2, 61.6], r = 26.9, style = "dial" },
+]
+
+[radio]
+id = "ic7300"
+name = "IC-7300"
+
+[body]
+size = [240, 95]
+radius_top = 3.0
+radius_bottom = 8.0
+colour = "#26282b"
+
+[screen]
+at = [114.0, 41.3]          # the LCD's centre
+size = [95.0, 53.8]         # 4.3 inch, 480 x 272
+
+[window]
+files = "emu_gui7300"      # work/<files>.json, _eeprom.bin, _flash.bin, _sd.img
+card_folder = "IC-7300"    # the radio's own folder on the SD card
+long_press = 1.0           # seconds (emulated) of the "Long press" mode
+drawn_only = ["TRANSMIT", "TUNER"]    # keys joined to nothing: what starts a transmission
+images = { eeprom = "work/ic7300/eeprom_after_init.bin" }   # used when not given
+outside = { heading = "microphone [?]:", keys = [["MIC DN [?]", "MIC DN"], ["MIC UP [?]", "MIC UP"]] }

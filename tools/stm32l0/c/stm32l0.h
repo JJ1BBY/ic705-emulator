@@ -1,4 +1,4 @@
-/* The STM32L051 peripheral models of tools/stm32l0/bus.py in C (notes/sub-cpu-in-tools.md 3.8).
+/* The STM32L051 peripheral models of tools/stm32l0/bus.py in C (MIT).
  * Pure C: no Unicorn, no emulator headers (tests/test_license_boundary.py). The CPU front end calls
  * l0_read / l0_write for the MMIO windows and l0_advance with the cycles it ran; DMA reaches memory
  * through the two function pointers of l0_set_mem.

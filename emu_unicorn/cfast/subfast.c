@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// The sub-CPU emulator in C (emu_unicorn/subcpu.py, emu_unicorn/sublink.py, notes/sub-cpu-in-tools.md
-// 3.2, 3.6, 3.8): the instruction count and the idle skip (block hook), exception entry and return,
+// The sub-CPU emulator in C (emu_unicorn/subcpu.py, emu_unicorn/sublink.py):
+// the instruction count and the idle skip (block hook), exception entry and return,
 // the MMIO windows to the peripheral models of tools/stm32l0/c (MIT, compiled into this DLL), the run
 // loop (SubCpu.run) and the link to the main CPU (SubCpuLink.update), which the main's C slice loop
 // runs as a gate without Python (rzabus rza_gate_set_ext).
@@ -55,7 +55,7 @@ EXPORT int subfast_init(void)
 
 // ---- the idle skip -----------------------------------------------------------------------------------
 // At the main screen the sub-CPU never sleeps: its main loop polls the GPIO inputs, about 470
-// instructions a round, 16 million a second (notes/sub-cpu-in-tools.md 3.5). Between two events (an
+// instructions a round, 16 million a second. Between two events (an
 // exception, an access of a peripheral other than a GPIO read, a change of an input) every round is
 // the same. The block hook finds that out by itself, without knowing the firmware:
 //
@@ -309,7 +309,7 @@ EXPORT void subfast_remove(subfast_t *c)
 }
 
 
-// ==== the whole sub-CPU in C (notes/sub-cpu-in-tools.md 3.8) ========================================
+// ==== the whole sub-CPU in C ========================================
 // The peripherals are the C models of tools/stm32l0/c/stm32l0.c (l0_bus); the run loop below is
 // SubCpu.run of emu_unicorn/subcpu.py; the link further below is SubCpuLink.update of
 // emu_unicorn/sublink.py. Python keeps them as the reference (IC705_SUB_C=0) and sees this state

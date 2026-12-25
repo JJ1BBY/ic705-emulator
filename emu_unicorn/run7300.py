@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the IC-7300 firmware.
 
-The flash image comes from tools/ic7300dat (`flash`); the tools here also take the DAT itself
-(flash_from: side A only, as `flash` writes it). The machine is the IC-705's
+The flash image comes from tools/ic7300dat (`flash`). The machine is the IC-705's
 UnicornMachine with the IC-7300 wiring of the models (tools/rza1h/board7300.py).
 Like the IC-705, it runs on the C version of the slice loop and register space when that can be built
-(Bus7300.c_parts / c_plan); IC705_C_BUS=0 (or machine(..., c=False)) runs the Python
+(speed stage 3; Bus7300.c_parts / c_plan); IC705_C_BUS=0 (or machine(..., c=False)) runs the Python
 version, the reference.
 
     .venv/Scripts/python -m emu_unicorn.run7300 work/ic7300/7300_143.flash.bin --steps 300000000
-    .venv/Scripts/python -m emu_unicorn.run7300 firmware/7300_143.dat --steps 300000000
 """
 
 from __future__ import annotations
@@ -20,6 +18,8 @@ from pathlib import Path
 
 import unicorn
 
+from emu_unicorn import board_run
+from emu_unicorn.radio import front_set          # noqa: F401 (also used by name from here)
 from emu_unicorn.run import UnicornMachine
 from tools.rza1h.board7300 import Bus7300
 
@@ -45,118 +45,44 @@ EXPECTED_VERSION_ADDRS = {0: 0x2002A4A8, 2: 0x2002A4B8, 4: 0x2002A4C0}
 # 10 000 stores there in `m.cs0_writes` (pc, address, size, value). The log is off by default: a memory
 # write hook makes Unicorn check every store the program makes, anywhere (the main screen ran about 1.5
 # times slower with it). The stores themselves are the same.
-CS0_SIZE = 0x00100000
-
-
-def is_dat(data: bytes) -> bool:
-    """An IC-7300 update file (its lengths and MD5s check out), not a flash image."""
-    from tools.ic7300dat import format as F
-    return len(data) != F.FLASH_SIZE and not F.check(data)
-
-
-def flash_from(path: Path) -> bytes:
-    """The 16 MiB flash image from `path`: a flash image as it is, or an IC-7300 DAT made into one
-    (tools/ic7300dat main_flash_image, side A)."""
-    data = Path(path).read_bytes()
-    if is_dat(data):
-        from tools.ic7300dat import format as F
-        return F.main_flash_image(F.parse(data))
-    return data
+CS0_SIZE = 0x00100000               # (mapped as Board.ram, tools/rza1h/board7300.py)
 
 
 def machine(flash: bytes, c: bool | None = None, cs0_log: bool | None = None) -> UnicornMachine:
     """c: None (default) the C version when usable (IC705_C_BUS: "0" Python, "1" required), True the C
-    version, False the Python version. cs0_log: keep the stores to CS0 in m.cs0_writes
+    version, False the Python version (speed stage 3-5). cs0_log: keep the stores to CS0 in m.cs0_writes
     (None: IC7300_CS0_LOG=1 turns it on)."""
     import os
     if cs0_log is None:
         cs0_log = os.environ.get("IC7300_CS0_LOG") == "1"
-    m = UnicornMachine(flash, c=c, bus=Bus7300())
-    m.bus.sync_rx.version_addrs = dict(EXPECTED_VERSION_ADDRS)
-    m.uc.mem_map(0, CS0_SIZE)
-    m.cs0_log = cs0_log
-    m.cs0_writes = []
-    m.resets = []                  # (bus ticks, pc) of every watchdog reset
-    m.after_reset = []             # callables (machine) run after a reset: hooks do not survive it
 
-    def cs0(uc, access, addr, size, value, user):
-        if len(m.cs0_writes) < 10000:
-            m.cs0_writes.append((uc.reg_read(unicorn.arm_const.UC_ARM_REG_PC), addr, size, value))
-    if cs0_log:
-        m.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, cs0, begin=0, end=CS0_SIZE - 1)
-    m.bus.wdt.on_reset = m.uc.emu_stop
-    sleep_at_standby(m)
-    run_once = m.run
+    def setup(m: UnicornMachine) -> None:
+        m.bus.sync_rx.version_addrs = dict(EXPECTED_VERSION_ADDRS)
+        m.cs0_log = cs0_log
+        m.cs0_writes = []
 
-    def run(steps: int, *args, **kw) -> dict:
-        """UnicornMachine.run, and a reset of the machine whenever the watchdog asks for one (the run
-        goes on after the reset until `steps` instructions in all)."""
-        done = 0
-        while True:
-            r = run_once(steps - done, *args, **kw)
-            done += r["steps"]
-            if r["status"].startswith("stalled") and m.asleep and done < steps:
-                continue               # asleep at the standby WFI: the same PC and registers, as they should be
-            if not m.bus.wdt.reset_requested:
-                r["steps"] = done
-                return r
-            reset(m)
-            if done >= steps:
-                return {"status": "step limit", "steps": done, "total": m.steps_done, "pc": m.pc(),
-                        "thumb": m.thumb()}
-    m.run = run
-    return m
+        def cs0(uc, access, addr, size, value, user):
+            if len(m.cs0_writes) < 10000:
+                m.cs0_writes.append((uc.reg_read(unicorn.arm_const.UC_ARM_REG_PC), addr, size, value))
+        if cs0_log:
+            m.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, cs0, begin=0, end=CS0_SIZE - 1)
+        sleep_at_standby(m)
+    return board_run.machine(flash, Bus7300, c, setup)
 
 
-# What an internal reset by the watchdog keeps [G: the manual's reset chapter is not checked for the
-# on-chip RAM]: the flash (as written so far), the on-chip RAM, the EEPROM, the SD card, the levels on
-# the pins (keys, lines from other boards), the front unit's table, and WRCSR (WOVF stays set; WRCSR
-# is cleared by a power-on reset only, hardware manual 12.3.3).
-def reset(m: UnicornMachine) -> None:
-    """Reset the machine in place after a watchdog overflow: a new machine from the flash as it is now,
-    with what a reset keeps carried over; `m` stays the same object (its state is replaced)."""
-    from tools.rza1h import machine as M
-    old = m.bus
-    flash = bytes(m.uc.mem_read(M.FLASH_BASE, M.FLASH_SIZE))
-    ram = bytes(m.uc.mem_read(M.RAM_BASE, M.RAM_SIZE))
-    resets = m.resets + [(old.ticks, m.pc())]
-    after, cs0_writes, steps = m.after_reset, m.cs0_writes, m.steps_done
-    n = machine(flash, c=m._cs is not None, cs0_log=m.cs0_log)
-    n.uc.mem_write(M.RAM_BASE, ram)
-    nb = n.bus
-    nb.riic[2].targets.memory = old.riic[2].targets.memory
-    for i, v in enumerate(list(old.ports.inputs)):
-        nb.ports.inputs[i] = v                    # in place: with the C version the levels live in C
-    nb.front.table[:] = old.front.table
-    nb.sync_rx.versions = dict(old.sync_rx.versions)
-    nb.wdt.wrcsr = old.wdt.wrcsr
-    card = old.sdhi.card
-    if card is not None:
-        nb.sdhi.insert(card)
-    n.resets, n.after_reset, n.cs0_writes, n.steps_done = resets, after, cs0_writes, steps
-    # the same object for the caller, the new machine inside: m's own attribute dict gets the new
-    # machine's contents and the new machine shares it, so every name for the machine (m, and the
-    # objects the closures of earlier machine() calls hold) sees the same state after any number
-    # of resets
-    d = m.__dict__
-    d.clear()
-    d.update(n.__dict__)
-    n.__dict__ = d
-    for fn in after:
-        fn(m)
+reset = board_run.reset
 
 
 def sleep_at_standby(m: UnicornMachine) -> None:
-    """Make the standby WFI (STANDBY_WFI) wait for an interrupt, as on the chip. Unicorn runs a WFI
-    as a no-op: switched off, the program then woke at once and waited 10 ms again on OSTM1 before
-    the next WFI, reading the timer and port 1 about 900 000 times per emulated second (0.009x of
-    real time). Here, with no interrupt waiting, the slice
-    ends at the WFI and its rest counts as idle time (the run loop's skipped-poll path), and the next
-    slice starts at the WFI again; once an interrupt has been taken (the power key's IRQ7, a timer),
-    the WFI lets the program go on, as the chip does after the handler returns."""
-    m.asleep = False
+    """The Python version of the slice loop: make the standby WFI (STANDBY_WFI) wait for an interrupt, as on the
+    chip. With no interrupt waiting, the slice ends at the WFI and
+    its rest counts as idle time (the run loop's skipped-poll path), and the next slice starts at the WFI
+    again; once an interrupt has been taken (the power key's IRQ7, a timer), the WFI lets the program go on,
+    as the chip does after the handler returns. The C version does this itself, without a hook and without an
+    address (cfast/cslice.c at_wfi): there, nothing is installed here."""
+    if m._cs is not None:
+        return
     m.woke = False
-    m.standby_press = None                        # power_on_at_standby: (hold_ticks,) to press here
     take = m.take_irq
 
     def take_irq() -> None:
@@ -167,11 +93,7 @@ def sleep_at_standby(m: UnicornMachine) -> None:
 
     def at_wfi(uc, addr, size, user):
         if m.standby_press is not None:
-            (hold,), m.standby_press = m.standby_press, None
-            if hold is None:
-                m.bus.power_key()
-            else:
-                m.bus.power_key(hold_ticks=hold)
+            m.press_power_now()
             m.asleep, m.woke = True, False        # the key's IRQ7 is taken here and wakes the WFI
             uc.emu_stop()
             return
@@ -182,51 +104,13 @@ def sleep_at_standby(m: UnicornMachine) -> None:
         m.asleep = True
         m._polling = True                         # the rest of the slice is idle time
         uc.emu_stop()                             # stopped before the WFI: the next slice starts at it
-
-    if m._cs is not None:
-        c_sleep(m)
-        return
     m.uc.hook_add(unicorn.UC_HOOK_CODE, at_wfi, begin=STANDBY_WFI, end=STANDBY_WFI)
-
-
-def c_sleep(m: UnicornMachine) -> None:
-    """The same WFI sleep on the C version of the slice loop. The C loop takes interrupts
-    itself (m.take_irq is not called), so "an interrupt was taken while asleep" is read from its count of
-    interrupts taken (cs_shared.irqs_total, never reset) against the count when the CPU went to sleep; and
-    the rest of the slice is marked idle with cs_shared.polling, as m._polling marks it in the Python loop."""
-    sh = m._cs.sh
-    m.sleep_mark = sh.irqs_total
-
-    def sleep(uc) -> None:
-        m.asleep, m.woke = True, False
-        m.sleep_mark = sh.irqs_total
-        uc.emu_stop()
-
-    def at_wfi(uc, addr, size, user):
-        if m.standby_press is not None:
-            (hold,), m.standby_press = m.standby_press, None
-            if hold is None:
-                m.bus.power_key()
-            else:
-                m.bus.power_key(hold_ticks=hold)
-            sleep(uc)                             # the key's IRQ7 is taken here and wakes the WFI
-            return
-        if (m.asleep and sh.irqs_total != m.sleep_mark) or m.woke or m.bus.irq_line():
-            m.woke = False
-            m.asleep = False                      # the WFI runs as a no-op: the program goes on
-            return
-        sh.polling = 1                            # the rest of the slice is idle time
-        sleep(uc)                                 # stopped before the WFI: the next slice starts at it
-
-    m.uc.hook_add(unicorn.UC_HOOK_CODE, at_wfi, begin=STANDBY_WFI, end=STANDBY_WFI)
-    m._cs._own_hooks = len(m.uc._callbacks)       # the machine's own hooks (rest-next keeping stays on)
 
 
 def power_on_at_standby(m: UnicornMachine, hold_ticks: int | None = None) -> None:
     """Press the power key the next time the CPU reaches the standby WFI (once), for hold_ticks P0
     ticks (default: the bus's POWER_HOLD_TICKS, 0.3 s). The slice ends there, so the IRQ7 interrupt is
-    taken at the WFI as on the real chip. The press is made by the WFI's own hook (sleep_at_standby):
-    a second code hook at the same address is not called once the first one has stopped the CPU."""
+    taken at the WFI as on the real chip."""
     m.standby_press = (hold_ticks,)
 
 
@@ -235,14 +119,6 @@ def power_on_at_standby(m: UnicornMachine, hold_ticks: int | None = None) -> Non
 # count (high byte first; one count = one tuning step), 27-28 twin PBT, 29 a second tuning knob,
 # 13-18 keys (bit 7 of 15 and 17 seen to act). The other bytes are not known.
 TOUCH_STATE, TOUCH_XY, MAIN_DIAL = 19, 20, 24
-
-
-def front_set(m: UnicornMachine, changes: dict[int, int]) -> None:
-    """Change bytes of the front unit's status table and send the whole table to the program."""
-    f = m.bus.front
-    for k, v in changes.items():
-        f.table[k] = v & 0xFF
-    f.send(b"\x00" + bytes(f.table))
 
 
 def touch(m: UnicornMachine, x: int, y: int, down: bool = True) -> None:
@@ -352,7 +228,11 @@ def main(argv=None) -> int:
     ap.add_argument("--power", action="store_true",
                     help="press the power key when the program first sleeps in its off loop")
     a = ap.parse_args(argv)
-    m = machine(flash_from(a.flash))
+    from emu_unicorn.radio import image_of
+    try:
+        m = machine(image_of(a.flash, "ic7300"))
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     if a.load:
         m.load_snapshot(a.load)
     if a.power:

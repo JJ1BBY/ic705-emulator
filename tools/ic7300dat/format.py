@@ -232,3 +232,12 @@ def _stream_end(main: bytes) -> int:
     n = u32(main, PROGRAM_OFFSET)
     _, used = lzss.decode(main[PROGRAM_OFFSET + 4:], n)
     return PROGRAM_OFFSET + 4 + used
+
+RADIO = "ic7300"
+
+
+def emulator_images(data: bytes) -> tuple[bytes, dict]:
+    """The flash image the emulator runs, and the other images only the DAT holds, by Spec.needs name
+    (emu_unicorn/radio.py). Joined to the emulator here so emu_unicorn/gui_firmware.py needs no per-radio case."""
+    dat = parse(data)
+    return main_flash_image(dat), {}

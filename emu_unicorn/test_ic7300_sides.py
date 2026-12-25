@@ -2,10 +2,9 @@
 """IC-7300 A/B sides in the emulator: the program's own side-mark
 writer, then POWER held to switch off, the watchdog reset, and the boot from the other side; A -> B -> A.
 
-Runs only with IC7300_EMU=1 and your own files (not in Git): the DAT (IC7300_DAT, default
-work/ic7300/7300_143.dat; program 1.43: the addresses below are that version's) and an EEPROM after
-the first start, work/ic7300/eeprom_after_init.bin (bootcheck7300 --save-eeprom).
-About a minute on the development PC.
+Runs only with IC7300_EMU=1 and the work files (not in Git):
+  work/ic7300/7300_143.dat, work/ic7300/eeprom_after_init.bin (bootcheck --save-eeprom).
+About 7 minutes.
 
     IC7300_EMU=1 .venv/Scripts/python -m unittest emu_unicorn.test_ic7300_sides
 """
@@ -18,11 +17,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "work" / "ic7300"
-DAT = Path(os.environ.get("IC7300_DAT") or WORK / "7300_143.dat")
+DAT = WORK / "7300_143.dat"
 EEPROM = WORK / "eeprom_after_init.bin"
 SIDE_FLAG = 0x20390398            # 1 = side A, 0 = side B
 STATE = 0x2039030F                # 1 = on, 2 = off
-MAIN_SCREEN_GPU_WORDS = 9874      # GPU words at the main screen after power-on (bootcheck7300)
+MAIN_SCREEN_GPU_WORDS = 9874      # GPU words at the main screen after power-on (bootcheck)
 
 
 @unittest.skipUnless(os.environ.get("IC7300_EMU") == "1" and DAT.exists() and EEPROM.exists(),
