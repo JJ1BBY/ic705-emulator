@@ -352,7 +352,7 @@ IC-7300 は、空の EEPROM から初回の起動でメイン画面まで進み�
 .venv\Scripts\python -m emu_unicorn.bootcheck work\ic7300\7300_143.flash.bin --eeprom work\ic7300\eeprom_after_init.bin --shot work\ic7300\boot
 ```
 
-正しく起動したとき（1.43）：`side (1 = A, 0 = B) ... 1`、`GPU words 9874`、`display configured: True` が出て、`GR2` の絵は上に `USB`、`FIL2`、大きな数字で **14.100.00**、`VFO A`、S メーターと Po の目盛りです（左上の赤い枠の「TX」は IC-705 と同じく、送信の意味ではありません）。
+正しく起動したとき（1.43）：`side (1 = A, 0 = B) ... 1`、`GPU words 10354`、`display configured: True` が出て、`GR2` の絵は上に `USB`、`FIL2`、大きな数字で **14.100.00**、`VFO A`、S メーターと Po の目盛りです（左上の赤い枠の「TX」は IC-705 と同じく、送信の意味ではありません）。
 
 ### 試験
 

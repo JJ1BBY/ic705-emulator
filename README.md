@@ -480,7 +480,7 @@ Check that a boot reaches the main screen without the window (prints counts and 
 .venv\Scripts\python -m emu_unicorn.bootcheck work\ic7300\7300_143.flash.bin --eeprom work\ic7300\eeprom_after_init.bin --shot work\ic7300\boot
 ```
 
-A correct start (1.43): `side (1 = A, 0 = B) ... 1`, `GPU words 9874`, `display configured: True`, and the `GR2`
+A correct start (1.43): `side (1 = A, 0 = B) ... 1`, `GPU words 10354`, `display configured: True`, and the `GR2`
 picture shows `USB` and `FIL2` at the top, **14.100.00** in large digits, `VFO A`, and the S-meter and Po scales (the
 red "TX" box at the top left does not mean transmitting, as on the IC-705).
 

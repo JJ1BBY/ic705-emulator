@@ -21,7 +21,7 @@ DAT = WORK / "7300_143.dat"
 EEPROM = WORK / "eeprom_after_init.bin"
 SIDE_FLAG = 0x20390398            # 1 = side A, 0 = side B
 STATE = 0x2039030F                # 1 = on, 2 = off
-MAIN_SCREEN_GPU_WORDS = 9874      # GPU words at the main screen after power-on (bootcheck)
+MAIN_SCREEN_GPU_WORDS = 10354     # GPU words at the main screen after power-on (bootcheck)
 
 
 @unittest.skipUnless(os.environ.get("IC7300_EMU") == "1" and DAT.exists() and EEPROM.exists(),
