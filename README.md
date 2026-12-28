@@ -537,6 +537,7 @@ wiring and models of the partners its firmware waits for (`tools/rza1h/board9700
 | Firmware | Status |
 | --- | --- |
 | Japanese version 1.50 | **Verified**: boots to the main screen; front keys and knobs, menus, power off and on, making its folders on the SD card. Development and tests used this version. |
+| Japanese version 1.60 | **Boots to the main screen** (checked on 2026-12-28 with the present code). The first boot from an empty EEPROM, the main dial, the menu and set screens, the mode list, and power off and on worked as with 1.50. The SD card, the window and the tests below have **not been checked** with this version. |
 | Other versions | **Not verified.** |
 
 ### Make the initialised EEPROM (once)
@@ -586,6 +587,6 @@ firmware with the models of a GPS receiver and of the wired LAN (about 20 s toge
 
 ### Not verified with the IC-9700
 
-- Firmware versions other than Japanese 1.50.
+- Firmware versions other than Japanese 1.50 and 1.60; with 1.60, anything beyond the table above (the SD card, the window, the tests, starting with an EEPROM made by 1.50).
 - Screens of functions that need the partner chips or a signal (satellite, DV, DD and others).
 - That it behaves as on a real radio over a long time.
